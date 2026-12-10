@@ -1,4 +1,4 @@
-# TagHIve - AGENTS.md
+# TagHive - AGENTS.md
 
 本文件为 Codex (Codex.ai/code) 在本仓库中工作时提供指导。
 
@@ -6,84 +6,70 @@
 
 TagHive 是一款基于标签的桌面文件管理工具。
 
-## 技术栈
+- **Tauri 2.0（Rust）**：外壳层，负责窗口、原生 OS 调用，以 sidecar 方式管理 Python 子进程
+- **Vue 3 + TypeScript**：前端，开发期监听 `:5173`，Vite 把 `/api` 与 `/socket.io` 代理到 sidecar
+- **Python FastAPI**：后端 sidecar，监听 `127.0.0.1:8721`（`TAGHIVE_PORT` 控制，Rust 端自动避让占用端口），独占 SQLite 数据库与文件扫描
 
-- **Tauri 2.0（Rust）** — 外壳层，负责窗口、原生 OS 调用，并以 sidecar 方式管理 Python 子进程的生命周期
-- **Vue 3 + TypeScript** — 前端，开发期监听 `:5173`，通过 Vite 代理把 `/api` 与 `/socket.io` 转发到 Python sidecar
-- **Python FastAPI** — 后端 sidecar，监听 `127.0.0.1:8721`（由 `TAGHIVE_PORT` 控制；Rust 端会自动避让占用端口），独占 SQLite 数据库与文件扫描
+功能行为、接口与数据一致性的细节见 `docs/reference.md`，媒体库的设计与取舍见 `plan/feature-media-library-1.md`。
 
 ## 关键约束
 
-- 前端通过 `/api` 与 `/socket.io` 调用后端；在 Tauri 容器中走真实端口，在浏览器 dev 模式下走 Vite 代理 —— 新增接口路径前缀必须保持 `/api`，否则代理与生产路由都会失配
-- SQLite 中文件名搜索使用 FTS5 虚拟表 `files_fts`，由数据库触发器维护（见 `src-python/app/db/models.py:FileSearch` 注释）；写入文件元数据时不要绕过 ORM 直写 FTS 表
-- 标签按 `workspace` 字段隔离；不同工作目录可以同名标签。`parent_id` 支持父子层级，删除父标签时需考虑子标签处理（当前默认弹窗询问「全部删除/层级提升」）
-- 关闭主窗口时 Rust 端以非阻塞方式终止 sidecar（`taskkill /T /F` fire-and-forget，见 `src-tauri/src/sidecar.rs:stop`），窗口即时关闭；`src-python/app/utils/parent_watch.py` 的父进程监控作为兜底防止孤儿进程。新增的后台任务务必能被 taskkill/SIGTERM 强杀，或自行响应父进程退出
+### 通用
 
-## 界面布局文档
+- 新增接口的路径前缀必须是 `/api`，否则 Vite 代理与生产路由都会失配
+- 文件名搜索用 FTS5 虚拟表 `files_fts`，由数据库触发器维护；写文件元数据时走 ORM，不直写 FTS 表
+- 标签按 `workspace` 隔离（为空的是全局标签），同一父标签下名称唯一，子标签与父标签同属一个作用域；删除父标签要处理子标签（全部删除或层级提升）
+- 新增的后台任务必须能被 taskkill/SIGTERM 强杀，或自行响应父进程退出（关窗时 Rust 端不等 sidecar 退出，`src-python/app/utils/parent_watch.py` 兜底）
 
-- 修改界面前，先用浏览器打开 [界面布局说明](docs/ui-layout.html)，通过可点击布局图及模块表，按固定编号定位涉及区域。该 HTML 沿用原优化结果报告中的布局图、样式和完整模块说明。
-- 界面布局、显示条件或职责发生变化时，更新命名源 `scripts/ui_module_registry.py`，再从项目根目录运行 `src-python/.venv/Scripts/python.exe scripts/build_optimization_results.py`，同步生成 `docs/ui-layout.html` 和优化结果报告并校验源码锚点。
-- `docs/ui-layout.html` 为生成文档，不直接手改；现有模块编号不随位置调整而改变。
+### 浏览维度与媒体库
+
+- 浏览维度是 `facet_kind` 非空的顶级标签，取值是它的直接子标签，只有一层；两者都是全局标签，维度本身不能加给文件。新建维度一律是 `category`
+- 媒体库只是标签的浏览视图，不属于任何工作区，也不是浏览模式。文件与取值的关系只存在 `file_tags`，库与维度的关系只存在 `media_library_facets`，不另存副本
+- 给文件加标签一律经过 `Repo.attach_tags`、`attach_tags_to_files`：拦截维度、替换不可交叉维度（`facet_multi` 为假）下原有的取值都在这里，不另写。合并标签、挪父级、切换 `facet_multi` 这些结构性操作不删已有关联
+- 删除媒体库的规则只写在 `Repo.plan_media_library_deletion`（范围判定复用 `_scope_ids_select`）：`Repo.delete_media_library` 与删除预览接口都按它算出的同一份计划，改规则时只改这里
+- 工作区视角（含全局视图）不显示维度与取值，媒体库视角只显示当前库的。过滤只在显示层做（`tagStore.libraryTagIds`、`workspaceTagTree`、`withoutLibraryTags`），不裁剪 `tagStore` 的标签树；工作区里整体替换文件标签时，把文件原有的维度取值并回去
+- 媒体库视角下点标签树不改变文件区，按取值筛选只走交叉筛选条
+- 应用内移动、删除目录时，在同一事务里改写媒体库的范围目录（`Repo.relocate_library_roots`、`drop_library_roots_within`），提交后发 `libraries_changed` 事件
+
+## 界面
+
+- 修改界面前先看 [界面布局说明](docs/ui-layout.html)，按固定的模块编号定位涉及区域
+- 布局、显示条件或职责变化时，改命名源 `scripts/ui_module_registry.py`，再在项目根目录运行 `src-python/.venv/Scripts/python.exe scripts/build_optimization_results.py` 重新生成。`docs/ui-layout.html` 是生成文档，不手改；已有的模块编号不变
+- 界面文案保持简短：只说发生了什么、需要做什么，不写客套话（「请您」「非常抱歉」「温馨提示」），不重复标题与上下文；不可逆操作的确认文案必须写明后果
 
 ## 常用命令
 
-### 一键启动
-
 ```bash
-# 项目根目录执行；Tauri 会自动拉起 Python sidecar 与前端 dev server
-cargo tauri dev
-```
+cargo tauri dev                  # 项目根目录执行；自动拉起 sidecar 与前端 dev server
 
-### 单独启动各层
-
-```bash
-# 仅启动 Python sidecar
 cd src-python
-uv run python -m app.main
+uv sync                          # 同步依赖，首次执行创建 src-python/.venv
+uv run python -m app.main        # 仅启动 sidecar
+uv run pytest                    # 全部测试；可接 tests/test_repo_tags.py 或 -k "test_name"
+uv add <package>                 # 新增依赖，开发依赖加 --dev
 
-# 仅启动前端
 cd src-ui
-npm run dev
-
-# 启动 Tauri（需要 sidecar 与前端已就绪）
-cargo tauri dev
+npm run dev                      # dev server，端口 5173（strictPort）
+npm run build                    # vue-tsc 类型检查 + Vite 构建，输出至 src-ui/dist/
+npm run test:review              # 审查回归测试
+npm run test:library             # 媒体库测试
 ```
-
-### 前端
-
-```bash
-cd src-ui
-npm run dev          # dev server，端口 5173（strictPort）
-npm run build        # 生产构建（vue-tsc 类型检查 + Vite 构建），输出至 src-ui/dist/
-```
-
-### Python
-
-```bash
-cd src-python
-uv sync                                # 同步依赖（含 dev 组），首次执行会创建 src-python/.venv
-uv run pytest                          # 运行 tests/ 下的所有测试
-uv run pytest tests/test_repo_tags.py  # 单个测试文件
-uv run pytest -k "test_name"           # 按名称过滤
-uv add <package>                       # 新增运行时依赖
-uv add --dev <package>                 # 新增开发依赖
-```
-
-## 代码风格
-
-- Python
-  - 函数/类定义须有中文注释，统一为 Google 规范
 
 ## 开发规范
 
+- Python 的函数与类定义须有中文注释，统一为 Google 规范
 - 每一次更新代码后，提供 Git 提交信息，由用户进行审核
-  - 提交信息格式：`[<type>] <subject>`
-  - `type`：feat、fix、docs、style、refactor 等
-  - 示例：`[feat] 添加日志输出功能`
-- 更新代码同时，检查 `README.md` 内容是否需要同步更新
-- 变更应用版本号时，必须同步修改以下三处保持一致（发布版本号）：
+  - 格式：`[<type>] <subject>`，`type` 为 feat、fix、docs、style、refactor 等，例如 `[feat] 添加日志输出功能`
+  - 只写一行；涉及多个功能就分多个提交
+- 更新代码同时，检查文档是否需要同步，按内容分到两处：
+  - `README.md` 面向用户，只写项目介绍、使用须知、开发与构建说明。只有这些变化才改它：新增或移除一项功能、环境要求、安装/运行/构建/测试命令、配置项、目录结构，以及用户必须知道的行为变化（丢数据、不兼容、不可回退这一类）
+  - 功能的具体行为、交互细节、接口字段与返回码、数据库迁移、边界情况写进 `docs/reference.md`，不写进 README
+  - 改 README 时改写已有的句子，不在句尾追加从句；一项功能一句话；不写实现细节、修复过程、测试数量与基准数字
+  - 没有上述变化就不动 README；拿不准该不该写时写进 `docs/reference.md`
+- 本文件只写不看代码就会做错的约束，每条一两句；接口字段、返回值与界面细节写进 `docs/reference.md`
+- 变更应用版本号时，以下三处保持一致（发布版本号）：
   - `src-tauri/tauri.conf.json` 的 `version`（决定安装包版本）
-  - `src-tauri/Cargo.toml` 的 `version`（改后需 `cargo check`/`cargo build` 更新 `Cargo.lock`）
+  - `src-tauri/Cargo.toml` 的 `version`（改后需 `cargo check` 或 `cargo build` 更新 `Cargo.lock`）
   - `src-python/pyproject.toml` 的 `version`
-  - 版本号 bump 与对应代码改动合并进同一个 commit；一批变更时放在最后一个 commit 或单列 `[chore] bump version to x.y.z` 收尾
-  - 注：`src-ui/package.json` 与 `src-python/app/main.py` 的 `version` 仅影响开发期/API 文档标题，非发布版本号，可不强制同步
+  - 版本号与对应代码改动放进同一个提交；一批变更时放在最后一个提交，或单列 `[chore] bump version to x.y.z` 收尾
+  - `src-ui/package.json` 与 `src-python/app/main.py` 的 `version` 不是发布版本号，可以不同步
