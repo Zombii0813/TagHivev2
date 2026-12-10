@@ -280,6 +280,37 @@ try {
       assert.deepEqual(calls, [1,2,3,2]); assert.equal(store.files[0].id, 4)
     } finally { stop() }
   })
+  await test('API client resends only idempotent requests after a lost response, any request after 401', async () => {
+    const { shouldRetry } = await server.ssrLoadModule('/src/api/client.ts')
+    const lost = method => ({ config: { method }, code: 'ECONNABORTED' })
+    // 超时或连接断开：写请求可能已在后端执行，重发会复制两份、导入两次
+    for (const method of ['post', 'put', 'delete', 'patch', 'POST']) assert.equal(shouldRetry(lost(method)), false, method)
+    for (const method of ['get', 'head', 'options', 'GET']) assert.equal(shouldRetry(lost(method)), true, method)
+    assert.equal(shouldRetry({ config: {} }), true)
+    // 401：请求在鉴权阶段就被拒绝，换凭据重发对任何方法都安全
+    assert.equal(shouldRetry({ config: { method: 'post' }, response: { status: 401 } }), true)
+    // 其他有响应的错误（含带 CORS 头的 500）一律不重发
+    for (const status of [400, 404, 409, 500]) assert.equal(shouldRetry({ config: { method: 'get' }, response: { status } }), false, String(status))
+    // 用 POST 传条件的只读查询显式标记后，没有响应也可以重发
+    assert.equal(shouldRetry({ config: { method: 'post', retryOnNetworkError: true } }), true)
+    // 前面的用例替换过 fileApi 上的方法，这里加载一份新的模块实例，测真实实现
+    const { fileApi: realFileApi } = await server.ssrLoadModule('/src/api/files.ts?retry-check')
+    const { apiClient } = await server.ssrLoadModule('/src/api/client.ts')
+    const previousPost = apiClient.post
+    const seen = []
+    apiClient.post = async (url, body, config) => { seen.push([url, config?.retryOnNetworkError === true]); return {} }
+    try {
+      await realFileApi.search({ text: '' }); await realFileApi.resolvePaths(['D:/a.jpg'])
+      await realFileApi.copy([1], 'D:/target')
+    } finally { apiClient.post = previousPost }
+    assert.deepEqual(seen, [['/api/files', true], ['/api/files/resolve', true], ['/api/files/copy', false]])
+  })
+  await test('write failures explain a lost response instead of resending and show backend details', async () => {
+    const { writeErrorMessage } = await server.ssrLoadModule('/src/api/client.ts')
+    assert.match(writeErrorMessage({ code: 'ECONNABORTED', config: { method: 'post' } }, '复制失败'), /^复制失败：请求没有得到响应，操作可能仍在后台进行/)
+    assert.equal(writeErrorMessage({ response: { status: 409, data: { detail: '这次导入正在提交，请等待完成' } } }, '导入失败'), '这次导入正在提交，请等待完成')
+    assert.equal(writeErrorMessage({ response: { status: 500, data: {} } }, '移动失败'), '移动失败')
+  })
   ElMessage.success = silentSuccess; ElMessage.warning = silentWarning
   console.log(JSON.stringify({ tests: results.length, results }))
 } finally {

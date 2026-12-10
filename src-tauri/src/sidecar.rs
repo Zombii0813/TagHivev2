@@ -133,6 +133,8 @@ impl PythonSidecar {
             .env("TAGHIVE_HOST", "127.0.0.1")
             .env("TAGHIVE_SESSION_TOKEN", &token)
             .env("TAGHIVE_INSTANCE_ID", &instance_id)
+            // 发布版本号的单一来源是 Cargo.toml，sidecar 的 /api/health 据此报告版本
+            .env("TAGHIVE_APP_VERSION", env!("CARGO_PKG_VERSION"))
             // 传入主进程 PID，供 sidecar 监控父进程存活；父进程异常退出时
             // sidecar 自我终止，避免孤儿进程锁定安装目录文件
             .env("TAGHIVE_PARENT_PID", std::process::id().to_string())

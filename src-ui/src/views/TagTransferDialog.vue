@@ -74,6 +74,7 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { invoke } from '@tauri-apps/api/core'
+import { writeErrorMessage } from '../api/client'
 import {
   tagApi,
   type ImportPreview,
@@ -281,7 +282,7 @@ async function commitImport() {
     step.value = 'done'
     emit('imported')
   } catch (err: any) {
-    ElMessage.error(`导入失败: ${err?.message ?? err}`)
+    ElMessage.error(writeErrorMessage(err, '导入失败'))
   } finally {
     committing.value = false
   }

@@ -724,6 +724,7 @@
 import { computed, onMounted, watch, ref, onUnmounted, nextTick } from 'vue'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import { invoke } from '@tauri-apps/api/core'
+import { writeErrorMessage } from '../api/client'
 import { useAppStore } from '../stores/app'
 import { useFileStore } from '../stores/files'
 import { useTagStore } from '../stores/tags'
@@ -737,7 +738,6 @@ import HoneycombTree from '../components/HoneycombTree.vue'
 import FolderTreePanel from '../components/FolderTreePanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import type { FileSummary, FolderNode, ChildDir } from '../types'
-import { open } from '@tauri-apps/plugin-shell'
 import { fileApi } from '../api/files'
 import { folderApi } from '../api/folders'
 import { thumbnailApi } from '../api/thumbnails'
@@ -1729,11 +1729,12 @@ function handleGridMouseDown(e: MouseEvent) {
 }
 
 async function handleFileDblClick(file: FileSummary) {
-  // 打开文件
+  // 用系统默认程序打开文件：经 Rust 端 open_file（ShellExecuteW，不经过 cmd）
   try {
-    await open(file.path)
+    await invoke('open_file', { path: file.path })
   } catch (error) {
     console.error('Failed to open file:', error)
+    ElMessage.error(`无法打开文件：${error}`)
   }
 }
 
@@ -2320,7 +2321,7 @@ async function confirmFileOp() {
     showFileOpDialog.value = false
     await refreshFileList()
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || `${fileOpMode.value === 'move' ? '移动' : '复制'}失败`)
+    ElMessage.error(writeErrorMessage(error, `${fileOpMode.value === 'move' ? '移动' : '复制'}失败`))
   } finally {
     fileOpSubmitting.value = false
   }

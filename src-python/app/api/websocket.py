@@ -99,9 +99,15 @@ def schedule_thumbnail_broadcast(result, task) -> None:
 
 @sio.event
 async def connect(sid: str, environ: dict, auth: dict | None = None):
-    """客户端连接"""
-    if not valid_token((auth or {}).get("token")):
-        return False
+    """客户端连接：握手必须带 {"token": 会话凭据}。
+
+    auth 是客户端可控的任意 JSON。不是对象时直接拒绝；不能让取值抛异常，
+    因为 python-socketio 只在 ConnectionRefusedError 或返回 False 时撤销连接，
+    其他异常会让未认证的连接留在已连接状态。
+    """
+    token = auth.get("token") if isinstance(auth, dict) else None
+    if not valid_token(token):
+        raise socketio.exceptions.ConnectionRefusedError("unauthorized")
     connected_clients.add(sid)
     logger.info(f"Client connected: {sid}")
     await sio.emit("connected", {"sid": sid}, room=sid)
@@ -129,6 +135,8 @@ async def ping(sid: str, data: dict):
 @sio.event
 async def subscribe_workspace(sid: str, data: dict):
     """订阅工作区文件变更"""
+    if sid not in connected_clients or not isinstance(data, dict):
+        return
     paths = data.get("paths") or ([data["path"]] if data.get("path") else [])
     if sid in active_watches:
         await asyncio.to_thread(active_watches.pop(sid).stop)
@@ -137,18 +145,19 @@ async def subscribe_workspace(sid: str, data: dict):
     loop = asyncio.get_running_loop()
     service = WatchService()
 
-    def dispatch(path: Path, kind: str, destination: Path | None = None):
+    def dispatch(path: Path, kind: str, destination: Path | None = None, root: Path | None = None):
         """从 watchdog 线程向主循环提交事件。"""
-        asyncio.run_coroutine_threadsafe(_handle_file_change(sid, path, kind, destination), loop)
+        asyncio.run_coroutine_threadsafe(_handle_file_change(sid, path, kind, destination, root), loop)
 
     for raw_path in dict.fromkeys(paths):
         path = Path(raw_path)
         if path.is_dir():
+            # root 随事件带上：删除类事件要先确认工作区根仍然可达
             await asyncio.to_thread(service.start, path,
-                on_change=lambda p: dispatch(p, "changed"),
-                on_delete=lambda p: dispatch(p, "deleted"),
-                on_move=lambda p, d: dispatch(p, "moved", d),
-                on_directory=lambda p: dispatch(p, "directory"))
+                on_change=lambda p, root=path: dispatch(p, "changed", root=root),
+                on_delete=lambda p, root=path: dispatch(p, "deleted", root=root),
+                on_move=lambda p, d, root=path: dispatch(p, "moved", d, root=root),
+                on_directory=lambda p, root=path: dispatch(p, "directory", root=root))
     active_watches[sid] = service
     await sio.emit("subscribed", {"paths": paths}, room=sid)
 
@@ -167,11 +176,31 @@ _change_lock = asyncio.Lock()
 
 
 @serialized_filesystem
-def _apply_file_change(file_path: Path, event_type: str, destination: Path | None):
-    """在线程内独占会话，同步外部文件操作并保留移动文件的 ID/标签。"""
+def _apply_file_change(
+    file_path: Path,
+    event_type: str,
+    destination: Path | None,
+    root: Path | None = None,
+) -> bool:
+    """在线程内独占会话，同步外部文件操作并保留移动文件的 ID/标签。
+
+    Args:
+        file_path: 事件的源路径。
+        event_type: changed / deleted / moved / directory。
+        destination: moved 事件的目标路径。
+        root: 产生事件的工作区根。删除类事件发生时根本身不可达（移动硬盘拔出、
+            网络盘断开），说明不是文件真的被删，此时不动索引。
+
+    Returns:
+        是否实际处理了事件；因工作区根不可达而跳过时为 False。
+    """
     from sqlalchemy import select
     from ..db.models import File
     from ..utils.paths import path_prefix
+    removal = event_type == "deleted" or (event_type == "directory" and not file_path.exists())
+    if removal and root is not None and not root.exists():
+        logger.warning("工作区根不可达，忽略删除事件，保留索引与标签: %s", file_path)
+        return False
     session = get_session()
     try:
         repo = Repo(session)
@@ -201,6 +230,7 @@ def _apply_file_change(file_path: Path, event_type: str, destination: Path | Non
             ScanService(session).scan_workspace(file_path)
         session.commit()
         repo.clear_all_caches()
+        return True
     except Exception:
         session.rollback()
         raise
@@ -208,11 +238,19 @@ def _apply_file_change(file_path: Path, event_type: str, destination: Path | Non
         session.close()
 
 
-async def _handle_file_change(sid: str, file_path: Path, event_type: str, destination: Path | None = None):
+async def _handle_file_change(
+    sid: str,
+    file_path: Path,
+    event_type: str,
+    destination: Path | None = None,
+    root: Path | None = None,
+):
     """串行处理监控事件，数据库与磁盘任务放入线程。"""
     try:
         async with _change_lock:
-            await asyncio.to_thread(_apply_file_change, file_path, event_type, destination)
+            applied = await asyncio.to_thread(_apply_file_change, file_path, event_type, destination, root)
+        if not applied:
+            return
         await broadcast_folder_tree_changed()
         await sio.emit("file_deleted" if event_type == "deleted" else "file_changed", {
             "path": file_path.as_posix(), "event": event_type,
@@ -230,6 +268,8 @@ _scan_jobs = {}
 @sio.event
 async def cancel_scan(sid: str, data: dict):
     """取消当前客户端的活动及排队扫描。"""
+    if sid not in connected_clients or not isinstance(data, dict):
+        return
     for job in list(_scan_jobs.values()):
         if job["sid"] == sid and (not data.get("task_id") or job["id"] == data["task_id"]):
             job["cancel"].set()
@@ -242,6 +282,8 @@ async def start_scan(sid: str, data: dict):
     import uuid
     from ..services.scan_service import ScanService
 
+    if sid not in connected_clients or not isinstance(data, dict):
+        return
     path = Path(data.get("path") or "")
     if not data.get("path") or not path.is_dir():
         await sio.emit("scan_error", {"message": "工作区不可访问", "remaining": sum(j["sid"] == sid for j in _scan_jobs.values())}, room=sid)

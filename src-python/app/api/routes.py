@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from ..utils.file_names import validate_name
 
-from ..utils.paths import path_prefix, is_within
+from ..utils.paths import path_prefix, is_within, normalized_path
 
 import os
 from pathlib import Path
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List
 from mimetypes import guess_type
 
@@ -86,6 +86,26 @@ def _build_unique_target_path(target_dir: Path, source_name: str) -> Path:
         if not candidate.exists():
             return candidate
         counter += 1
+
+
+def _workspace_tags_to_keep(tags, target_workspace: str | None):
+    """跨工作区移动时挑出文件应保留的标签。
+
+    标签的作用域入库时是 POSIX 写法，而前端传来的工作区路径来自系统对话框，
+    在 Windows 上是反斜杠写法。两边都经 normalized_path 规范化（分隔符、大小写、
+    结尾斜杠）后再比较，否则同一工作区内的移动也会被当成跨工作区，剥掉全部标签。
+
+    Args:
+        tags: 文件当前挂着的标签。
+        target_workspace: 目标所在的工作区根；为空表示不做清理。
+
+    Returns:
+        需要保留的标签列表；target_workspace 为空时返回 None，表示原样保留。
+    """
+    if not target_workspace:
+        return None
+    target = normalized_path(target_workspace)
+    return [t for t in tags if t.workspace is None or normalized_path(t.workspace) == target]
 
 
 def _ensure_path_within_root(path: Path, root: Path) -> None:
@@ -364,9 +384,12 @@ async def get_file_media_info(
     Raises:
         HTTPException: 文件记录不存在（404）。
     """
+    from starlette.concurrency import run_in_threadpool
     from app.utils.media_info import extract_media_info, is_media_file
 
-    file_row = repo.get_file_by_id(file_id)
+    # 数据库读写都可能等写锁（busy_timeout 30 秒），一律放进线程池，
+    # 不能在事件循环线程里同步执行，否则整个后端（含 WebSocket）会一起停摆
+    file_row = await run_in_threadpool(repo.get_file_by_id, file_id)
     if not file_row:
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -382,22 +405,24 @@ async def get_file_media_info(
 
     file_path = Path(file_row.path)
     # 非媒体文件或文件已不在磁盘上：直接返回空结果，不落库（避免掩盖后续文件恢复）
-    if not is_media_file(file_path) or not file_path.exists():
+    if not is_media_file(file_path) or not await run_in_threadpool(file_path.exists):
         return MediaInfoDTO(file_id=file_id)
 
     # PyAV 解封装是阻塞 IO/CPU 操作，放线程池避免卡住事件循环
-    from starlette.concurrency import run_in_threadpool
-
     info = await run_in_threadpool(extract_media_info, file_path)
 
-    repo.update_media_info(
-        file_id,
-        duration=info.duration,
-        width=info.width,
-        height=info.height,
-        bitrate=info.bitrate,
-    )
-    repo.session.commit()
+    def save() -> None:
+        """写回探测结果并提交。"""
+        repo.update_media_info(
+            file_id,
+            duration=info.duration,
+            width=info.width,
+            height=info.height,
+            bitrate=info.bitrate,
+        )
+        repo.session.commit()
+
+    await run_in_threadpool(save)
 
     return MediaInfoDTO(
         file_id=file_id,
@@ -616,13 +641,9 @@ def move_files(
             file_row = repo.upsert_file(meta, existing_id=file.id)
 
             # 跨工作区移动时清理不属于目标工作区的标签关联
-            if target_workspace:
-                kept_tags = [
-                    t for t in file_row.tags
-                    if t.workspace is None or t.workspace == target_workspace
-                ]
-                if len(kept_tags) != len(file_row.tags):
-                    file_row.tags = kept_tags
+            kept_tags = _workspace_tags_to_keep(file_row.tags, target_workspace)
+            if kept_tags is not None and len(kept_tags) != len(file_row.tags):
+                file_row.tags = kept_tags
 
             moved_files.append(_to_file_summary(file_row))
 
@@ -1365,13 +1386,9 @@ def move_folder(
             file_row = repo.upsert_file(meta, existing_id=file.id)
 
             # 跨工作区移动时清理不属于目标工作区的标签关联
-            if target_workspace:
-                kept_tags = [
-                    t for t in file_row.tags
-                    if t.workspace is None or t.workspace == target_workspace
-                ]
-                if len(kept_tags) != len(file_row.tags):
-                    file_row.tags = kept_tags
+            kept_tags = _workspace_tags_to_keep(file_row.tags, target_workspace)
+            if kept_tags is not None and len(kept_tags) != len(file_row.tags):
+                file_row.tags = kept_tags
 
             moved_files.append(_to_file_summary(file_row))
 
@@ -1437,7 +1454,8 @@ def copy_folder(
 def health_check():
     """健康检查"""
     from ..security import INSTANCE_ID
-    return {"status": "ok", "version": "0.10.0", "instance_id": INSTANCE_ID}
+    from ..version import get_app_version
+    return {"status": "ok", "version": get_app_version(), "instance_id": INSTANCE_ID}
 
 
 # ========== 标签导入导出 ==========
@@ -1521,14 +1539,32 @@ def export_tags(
     )
 
     workspace_name = Path(payload.workspace).name or "workspace"
-    timestamp = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     filename = f"taghive-export-{workspace_name}-{timestamp}.thpack"
 
     return Response(
         content=data,
         media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _attachment_disposition(filename)},
     )
+
+
+def _attachment_disposition(filename: str) -> str:
+    """生成能放进响应头的 Content-Disposition。
+
+    响应头按 latin-1 编码，文件名直接写进去时中文等字符会让整个响应 500。
+    这里给出 ASCII 兜底名，真实文件名按 RFC 5987 用 filename* 百分号编码。
+
+    Args:
+        filename: 原始文件名，可含任意 Unicode 字符。
+
+    Returns:
+        Content-Disposition 头的值。
+    """
+    from urllib.parse import quote
+
+    fallback = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_" for ch in filename)
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
 @router.post("/tags/import/preview", response_model=ImportPreviewDTO)
@@ -1614,10 +1650,42 @@ def import_commit(
 ):
     """按用户裁决执行导入：单事务写入标签 + 文件标签关联"""
     store = get_import_store()
-    entry = store.get(request.token)
+    entry, state = store.claim(request.token)
+    if state == "busy":
+        raise HTTPException(status_code=409, detail="这次导入正在提交，请等待完成")
     if entry is None:
         raise HTTPException(status_code=404, detail="导入会话已失效，请重新上传")
+    try:
+        summary = _commit_claimed_import(request, entry, repo)
+    except BaseException:
+        # 提交失败时放回会话，用户可以改正裁决后重试
+        store.release(request.token)
+        raise
+    store.discard(request.token)
+    repo.invalidate_tags_cache()
 
+    return ImportSummaryDTO(
+        tags_created=summary.tags_created,
+        tags_reused=summary.tags_reused,
+        files_linked=summary.files_linked,
+        files_skipped=summary.files_skipped,
+    )
+
+
+def _commit_claimed_import(request: ImportCommitRequestDTO, entry, repo: Repo):
+    """按用户裁决把已占用的导入会话写入数据库（单事务）。
+
+    Args:
+        request: 提交请求，含标签与文件的裁决。
+        entry: 已由 ImportSessionStore.claim 占用的会话。
+        repo: 数据访问层。
+
+    Returns:
+        commit_import 的统计结果。
+
+    Raises:
+        HTTPException: 裁决不合法（400）。
+    """
     plan = ImportPlan(workspace=entry.target_workspace)
     for td in request.tag_decisions:
         plan.tag_strategy[td.export_id] = td.strategy
@@ -1639,13 +1707,4 @@ def import_commit(
     except Exception:
         repo.session.rollback()
         raise
-
-    store.discard(request.token)
-    repo.invalidate_tags_cache()
-
-    return ImportSummaryDTO(
-        tags_created=summary.tags_created,
-        tags_reused=summary.tags_reused,
-        files_linked=summary.files_linked,
-        files_skipped=summary.files_skipped,
-    )
+    return summary

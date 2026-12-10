@@ -7,6 +7,7 @@
 import { ElMessage } from 'element-plus'
 import { fileApi } from '../api/files'
 import { folderApi } from '../api/folders'
+import { writeErrorMessage } from '../api/client'
 import type { ItemDragState } from './dragItems'
 
 /** 落点信息：目标目录及其所属工作区，copy 为真表示复制而非移动 */
@@ -63,7 +64,7 @@ export async function transferItems(
 
     return false
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || (copy ? '复制失败' : '移动失败'))
+    ElMessage.error(writeErrorMessage(error, copy ? '复制失败' : '移动失败'))
     return false
   }
 }

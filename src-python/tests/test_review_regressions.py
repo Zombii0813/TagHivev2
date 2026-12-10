@@ -195,6 +195,8 @@ async def test_f05_watchdog_thread_dispatches_to_main_loop(tmp_path, monkeypatch
 
     monkeypatch.setattr(ws, "WatchService", Watch)
     monkeypatch.setattr(ws, "_handle_file_change", handle)
+    # 事件处理只接受握手已认证的连接
+    monkeypatch.setattr(ws, "connected_clients", {"test"})
     await ws.subscribe_workspace("test", {"paths": [str(root)]})
     await asyncio.wait_for(observed.wait(), 2)
     await ws.unsubscribe_workspace("test", {})
@@ -253,7 +255,10 @@ async def test_f07_rest_socket_and_media_authentication():
         assert (await client.get("/api/files/1/preview?session=wrong")).status_code == 401
         assert (await client.delete(f"/api/files/1?session={SESSION_TOKEN}")).status_code == 401
         assert (await client.get("/api/health", headers={**trusted, "Host": "rebinding.example"})).status_code == 400
-    assert await connect("unauthorized", {}, {"token": "wrong"}) is False
+    from socketio.exceptions import ConnectionRefusedError
+    for bad_auth in ({"token": "wrong"}, None, "not-an-object", ["token"], 42):
+        with pytest.raises(ConnectionRefusedError):
+            await connect("unauthorized", {}, bad_auth)
     await connect("authorized", {}, {"token": SESSION_TOKEN})
     await disconnect("authorized")
 

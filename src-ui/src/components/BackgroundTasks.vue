@@ -75,7 +75,7 @@ async function refresh() {
   clearTimeout(timer)
   try {
     const [value, status] = await Promise.all([
-      showDuration.value ? apiClient.post<typeof coverage.value>('/api/media/coverage', scope.value) : Promise.resolve(null),
+      showDuration.value ? apiClient.post<typeof coverage.value>('/api/media/coverage', scope.value, { retryOnNetworkError: true }) : Promise.resolve(null),
       apiClient.get<typeof job.value>('/api/media/probe'),
     ])
     if (disposed || request !== version) return

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -9,6 +10,9 @@ from watchdog.observers import Observer
 
 
 from ..utils.ignore import should_ignore, IGNORED_PATTERNS
+from ..utils.paths import normalized_path
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -85,7 +89,22 @@ class _WatchHandler(FileSystemEventHandler):
         elif self.on_move:
             self.on_move(source, target)
 
+    def _is_root(self, path: Path) -> bool:
+        """判断事件路径是不是被监听的工作区根本身。"""
+        if self.root is None:
+            return False
+        try:
+            return normalized_path(path) == normalized_path(self.root)
+        except (OSError, ValueError):
+            return False
+
     def on_deleted(self, event) -> None:
+        # 移动硬盘拔出、网络盘断开时，watchdog 会合成一个「根目录被删」事件并停止监听。
+        # 根本身的删除事件一律不同步到索引：真被删除的工作区留给重新扫描处理
+        # （扫描在根不可达时中止，不清理索引），避免一次拔盘清空整个工作区的标签。
+        if self._is_root(Path(event.src_path)):
+            logger.warning("监听根目录不可用，停止同步其删除事件: %s", event.src_path)
+            return
         if event.is_directory:
             if self.on_directory and not should_ignore(Path(event.src_path), self.root):
                 self.on_directory(Path(event.src_path))

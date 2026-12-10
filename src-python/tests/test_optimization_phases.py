@@ -269,6 +269,8 @@ async def test_scan_queue_serializes_and_reports_remaining(tmp_db, tmp_path, mon
     monkeypatch.setattr(ws.sio, 'emit', emit)
     monkeypatch.setattr(ws, 'broadcast_folder_tree_changed', broadcast)
     monkeypatch.setattr(ws, '_scan_queue_lock', asyncio.Lock())
+    # 事件处理只接受握手已认证的连接
+    monkeypatch.setattr(ws, 'connected_clients', {'demo'})
     tasks = [asyncio.create_task(ws.start_scan('demo', {'path': str(root)})) for root in [root_a, root_b]]
     try:
         assert await asyncio.to_thread(entered.wait, 2)

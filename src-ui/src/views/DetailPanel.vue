@@ -171,7 +171,6 @@ import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useThumbnail } from '../composables/useThumbnail'
 import { Document, Headset, Folder, Plus } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { open } from '@tauri-apps/plugin-shell'
 import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from '../stores/app'
 import { useFileStore } from '../stores/files'
@@ -405,8 +404,7 @@ async function openFile() {
     await invoke('open_file', { path: selectedFile.value.path })
   } catch (error) {
     console.error('Failed to open file:', error)
-    // 降级到前端shell打开
-    await open(selectedFile.value.path)
+    ElMessage.error(`无法打开文件：${error}`)
   }
 }
 
@@ -421,11 +419,7 @@ async function openFolder() {
     await invoke('open_folder', { path: folderPath, filePath: selectedFile.value.path })
   } catch (error) {
     console.error('Failed to open folder:', error)
-    // 降级到前端shell打开
-    const path = selectedFile.value.path
-    const lastSlash = path.lastIndexOf('\\') > path.lastIndexOf('/') ? path.lastIndexOf('\\') : path.lastIndexOf('/')
-    const folderPath = lastSlash > 0 ? path.substring(0, lastSlash) : path
-    await open(folderPath)
+    ElMessage.error(`无法打开所在目录：${error}`)
   }
 }
 

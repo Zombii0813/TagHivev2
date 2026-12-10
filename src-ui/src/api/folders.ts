@@ -1,4 +1,4 @@
-import { apiClient } from './client'
+import { apiClient, DELETE_TIMEOUT_MS } from './client'
 import type { FolderTree, FolderContents, CreateFolderResult, FileBatchResult } from '../types'
 
 export const folderApi = {
@@ -58,7 +58,7 @@ export const folderApi = {
     return apiClient.post('/api/folders/delete', {
       root_path: rootPath,
       folder_path: folderPath,
-    })
+    }, { timeout: DELETE_TIMEOUT_MS })
   },
 
   // 移动整个文件夹到目标父目录（支持跨工作区）

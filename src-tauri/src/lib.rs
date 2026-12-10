@@ -8,6 +8,7 @@ mod sidecar;
 mod instance;
 mod window_bounds;
 mod window_state;
+mod shell_open;
 use sidecar::PythonSidecar;
 
 /// 应用状态
@@ -269,37 +270,16 @@ async fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("Failed to read file: {}", e))
 }
 
+/// 用系统默认程序打开文件（网格双击、Enter、详情栏「打开」共用的唯一入口）。
+///
+/// Windows 上走 ShellExecuteW，不经过 cmd，文件名里的 `&`、`^`、`%` 不会被解释。
 #[tauri::command]
 async fn open_file(path: String) -> Result<(), String> {
-    use std::process::Command;
-
     log::info!("open_file called: {}", path);
-
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd")
-            .args(["/c", "start", "", &path])
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        Command::new("xdg-open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-    }
-
-    Ok(())
+    let target = shell_open::validate_target(&path)?;
+    tauri::async_runtime::spawn_blocking(move || shell_open::open_path(&target))
+        .await
+        .map_err(|e| format!("Failed to open file: {}", e))?
 }
 
 #[tauri::command]

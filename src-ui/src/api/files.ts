@@ -1,10 +1,10 @@
-import { apiClient } from './client'
+import { apiClient, DELETE_TIMEOUT_MS } from './client'
 import type { FileDetail, SearchQuery, SearchResult, FileTagsUpdate, ResolveFilesResult, ImportFilesResult, FileSummary, FileBatchResult, MediaInfo } from '../types'
 
 export const fileApi = {
   // 搜索文件
   async search(query: SearchQuery): Promise<SearchResult> {
-    return apiClient.post<SearchResult>('/api/files', query)
+    return apiClient.post<SearchResult>('/api/files', query, { retryOnNetworkError: true })
   },
 
   // 获取文件详情
@@ -20,7 +20,7 @@ export const fileApi = {
 
   // 按路径解析已扫描文件
   async resolvePaths(paths: string[]): Promise<ResolveFilesResult> {
-    return apiClient.post<ResolveFilesResult>('/api/files/resolve', { paths })
+    return apiClient.post<ResolveFilesResult>('/api/files/resolve', { paths }, { retryOnNetworkError: true })
   },
 
   // 导入外部文件到指定目录
@@ -38,7 +38,7 @@ export const fileApi = {
 
   // 删除文件
   async delete(id: number): Promise<{ success: boolean }> {
-    return apiClient.delete<{ success: boolean }>(`/api/files/${id}`)
+    return apiClient.delete<{ success: boolean }>(`/api/files/${id}`, { timeout: DELETE_TIMEOUT_MS })
   },
 
   // 重命名文件

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from app.security import ALLOWED_ORIGINS, authorize_request
@@ -21,6 +22,7 @@ from app.api import router
 from app.api.websocket import sio
 from app.db import init_db
 from app.config import settings
+from app.version import get_app_version
 
 # 配置日志 - 使用自定义格式器避免 uvicorn 的 isatty 问题
 class SafeFormatter(logging.Formatter):
@@ -89,9 +91,51 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="TagHive API",
     description="TagHive Python Sidecar API",
-    version="0.0.1",
+    version=get_app_version(),
     lifespan=lifespan,
 )
+
+
+class UnhandledErrorMiddleware:
+    """把未捕获的异常转成 JSON 500 响应，让它经过 CORS 中间件带上跨源头。
+
+    Starlette 默认由最外层的 ServerErrorMiddleware 生成 500，它在 CORS 之外，
+    响应不带 Access-Control-Allow-Origin。Tauri 里前端与后端跨源，浏览器会拦下
+    这个响应，前端只看到 Network Error，无法区分「服务端出错」与「请求没送达」。
+    响应已经开始发送（流式响应中途出错）时无法改写，原样抛出。
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def tracking_send(message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracking_send)
+        except Exception:
+            if started:
+                raise
+            logger.exception("Unhandled error: %s %s", scope.get("method"), scope.get("path"))
+            response = JSONResponse({"detail": "Internal Server Error"}, status_code=500)
+            await response(scope, receive, send)
+
+
+# 先加的中间件在内层。由外到内：TrustedHost → CORS → 鉴权 → 异常兜底 → 路由。
+# 异常兜底与鉴权都在 CORS 之内，它们生成的 500、401、403 才带跨源头：
+# Tauri 里前端与后端跨源，不带这些头的响应会被浏览器拦下，前端只看到 Network Error，
+# 无法据 401 换凭据重发，也无法显示后端的错误说明
+app.add_middleware(UnhandledErrorMiddleware)
+app.middleware("http")(authorize_request)
 
 # 配置 CORS
 app.add_middleware(
@@ -102,7 +146,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.middleware("http")(authorize_request)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
 
 # 挂载 REST API
