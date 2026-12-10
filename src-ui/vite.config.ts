@@ -26,6 +26,7 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    sourcemap: true,
+    // 生产包不带 sourcemap（它会随 frontendDist 嵌入安装包）；需要调试时设 TAGHIVE_SOURCEMAP=1 再构建
+    sourcemap: process.env.TAGHIVE_SOURCEMAP === '1',
   },
 })

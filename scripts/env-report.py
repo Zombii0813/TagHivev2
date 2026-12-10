@@ -960,9 +960,9 @@ print("__TAGHIVE_PROBE__" + json.dumps(out, ensure_ascii=False, default=str))
 def collect_dependency_locks(root: Path) -> dict[str, Any]:
     """采集依赖锁定状态与关键包的实际安装版本。
 
-    ``Cargo.lock`` 未纳入版本控制（见 ``.gitignore``），且 ``package.json`` /
-    ``Cargo.toml`` 使用了 ``^`` 与 caret 语义化范围，两台机器解析出的实际版本
-    可能不同 —— 这会直接改变 Tauri/wry 行为与前端渲染。
+    ``Cargo.lock`` 已纳入版本控制，但 ``package.json`` / ``Cargo.toml`` 使用了
+    ``^`` 与 caret 语义化范围；锁文件被本地改动、删除或没有按 ``--locked`` 构建时，
+    两台机器解析出的实际版本可能不同 —— 这会直接改变 Tauri/wry 行为与前端渲染。
 
     Args:
         root: 项目根目录。
