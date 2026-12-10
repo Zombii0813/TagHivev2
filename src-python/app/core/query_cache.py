@@ -2,17 +2,51 @@
 
 提供内存缓存机制，用于缓存标签列表、文件夹树等相对静态的数据，
 减少数据库查询次数，提升响应速度。
+
+另有一个进程内的数据版本号（data_generation）：数据库连接上每执行一条写语句、
+以及写过数据的连接归还连接池（即提交或回滚之后）时各加一，由 db.session 的
+连接事件维护。依赖数据库内容的缓存把它放进缓存键，写入之后旧条目自然不再命中，
+不必在每个写入点手动失效。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Generic, List, Optional, TypeVar
 
 T = TypeVar("T")
+
+# 数据版本号；只增不减，读取不加锁（整数读取在 CPython 中是原子的）
+_data_generation = 0
+_data_generation_lock = threading.Lock()
+
+
+def data_generation() -> int:
+    """读取当前的数据版本号。
+
+    要缓存的查询必须在执行之前读取版本号并放进缓存键：查询期间若有写入提交，
+    版本号已经变了，这份结果按旧版本号存入，以后不会被取到。
+
+    Returns:
+        当前版本号
+    """
+    return _data_generation
+
+
+def bump_data_generation() -> int:
+    """数据版本号加一，使按旧版本号缓存的结果全部失效。
+
+    Returns:
+        加一之后的版本号
+    """
+    global _data_generation
+    with _data_generation_lock:
+        _data_generation += 1
+        return _data_generation
 
 
 @dataclass
@@ -50,6 +84,8 @@ class QueryCache:
     - TTL（生存时间）自动过期
     - 最大容量限制和LRU淘汰
     - 缓存统计信息
+
+    接口在线程池里并发执行，读写都在同一把锁内完成。
     """
 
     def __init__(
@@ -67,6 +103,7 @@ class QueryCache:
         self._max_size = max_size
         self._default_ttl = default_ttl
         self._stats = CacheStats()
+        self._lock = threading.RLock()
 
     def _generate_key(self, *args, **kwargs) -> str:
         """生成缓存键"""
@@ -86,19 +123,20 @@ class QueryCache:
         Returns:
             缓存值，如果不存在或已过期则返回 None
         """
-        entry = self._cache.get(key)
-        if entry is None:
-            self._stats.misses += 1
-            return None
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                self._stats.misses += 1
+                return None
 
-        if entry.is_expired():
-            del self._cache[key]
-            self._stats.misses += 1
-            self._stats.size = len(self._cache)
-            return None
+            if entry.is_expired():
+                del self._cache[key]
+                self._stats.misses += 1
+                self._stats.size = len(self._cache)
+                return None
 
-        self._stats.hits += 1
-        return entry.value
+            self._stats.hits += 1
+            return entry.value
 
     def set(
         self,
@@ -113,19 +151,20 @@ class QueryCache:
             value: 缓存值
             ttl: 过期时间（秒），None则使用默认值
         """
-        # 如果缓存已满，移除最旧的条目
-        if len(self._cache) >= self._max_size and key not in self._cache:
-            self._evict_oldest()
+        with self._lock:
+            # 如果缓存已满，移除最旧的条目
+            if len(self._cache) >= self._max_size and key not in self._cache:
+                self._evict_oldest()
 
-        self._cache[key] = CacheEntry(
-            value=value,
-            timestamp=time.time(),
-            ttl=ttl or self._default_ttl,
-        )
-        self._stats.size = len(self._cache)
+            self._cache[key] = CacheEntry(
+                value=value,
+                timestamp=time.time(),
+                ttl=ttl or self._default_ttl,
+            )
+            self._stats.size = len(self._cache)
 
     def _evict_oldest(self) -> None:
-        """淘汰最旧的缓存条目"""
+        """淘汰最旧的缓存条目（调用方已持有锁）"""
         if not self._cache:
             return
 
@@ -145,11 +184,12 @@ class QueryCache:
         Returns:
             是否成功移除
         """
-        if key in self._cache:
-            del self._cache[key]
-            self._stats.size = len(self._cache)
-            return True
-        return False
+        with self._lock:
+            if key in self._cache:
+                del self._cache[key]
+                self._stats.size = len(self._cache)
+                return True
+            return False
 
     def invalidate_pattern(self, pattern: str) -> int:
         """使匹配模式的缓存失效
@@ -160,21 +200,24 @@ class QueryCache:
         Returns:
             移除的条目数
         """
-        keys_to_remove = [k for k in self._cache.keys() if pattern in k]
-        for key in keys_to_remove:
-            del self._cache[key]
-        self._stats.size = len(self._cache)
-        return len(keys_to_remove)
+        with self._lock:
+            keys_to_remove = [k for k in self._cache.keys() if pattern in k]
+            for key in keys_to_remove:
+                del self._cache[key]
+            self._stats.size = len(self._cache)
+            return len(keys_to_remove)
 
     def clear(self) -> None:
         """清空所有缓存"""
-        self._cache.clear()
-        self._stats.size = 0
+        with self._lock:
+            self._cache.clear()
+            self._stats.size = 0
 
     def get_stats(self) -> CacheStats:
         """获取缓存统计信息"""
-        self._stats.size = len(self._cache)
-        return self._stats
+        with self._lock:
+            self._stats.size = len(self._cache)
+            return self._stats
 
     def cached(
         self,

@@ -13,24 +13,30 @@
           @keydown="handleTabKey(tab.id, $event)"
           :class="[
             'tab-item',
-            { active: tab.id === fileStore.activeTabId, 'drop-active': dropHoverTabId === tab.id },
+            { active: tab.id === fileStore.activeTabId, 'drop-active': dropHoverTabId === tab.id, pinned: tab.pinned },
           ]"
           :style="tabStyle(tab)"
           :title="tabTooltip(tab)"
           @click="handleSwitch(tab.id)"
           @mousedown.middle.prevent="handleClose(tab.id)"
+          @contextmenu.prevent="openTabMenu(tab, $event)"
         >
           <!-- 圆角底板：独立一层，圆角只作用于背景，不裁剪内容 -->
           <span class="tab-shape" />
+          <!-- 固定标志：左上角的小图钉，画在标签盒子里面，不替换浏览模式图标 -->
+          <span v-if="tab.pinned" class="tab-pin" role="img" aria-label="已固定">
+            <el-icon :size="9"><PinIcon /></el-icon>
+          </span>
           <el-icon class="tab-icon"><component :is="tabIcon(tab)" /></el-icon>
-          <span class="tab-name">{{ tabTitle(tab) }}</span>
+          <span class="tab-name">{{ titleOf(tab) }}</span>
+          <!-- 固定的标签页不给关闭按钮：先取消固定才能关 -->
           <el-button
-            v-if="fileStore.tabList.length > 1"
+            v-if="fileStore.tabList.length > 1 && !tab.pinned"
             class="tab-close-btn"
             circle
             size="small"
             :title="'关闭标签页'"
-            :aria-label="`关闭 ${tabTitle(tab)}`"
+            :aria-label="`关闭 ${titleOf(tab)}`"
             @click.stop="handleClose(tab.id)"
           >
             <el-icon><Close /></el-icon>
@@ -53,25 +59,62 @@
         <el-icon><Plus /></el-icon>
       </button>
     </div>
+
+    <!-- 标签页右键菜单（CTX-05） -->
+    <el-popover
+      :visible="tabMenuVisible"
+      :virtual-ref="tabMenuTrigger"
+      virtual-triggering
+      trigger="contextmenu"
+      placement="bottom-start"
+      :width="132"
+      popper-class="context-menu-popover"
+      @update:visible="(val: boolean) => { if (!val) tabMenuVisible = false }"
+    >
+      <div class="context-menu">
+        <div class="context-menu-item" @click="toggleMenuTabPinned">
+          <el-icon><PinIcon /></el-icon>
+          <span>{{ menuTab?.pinned ? '取消固定' : '固定' }}</span>
+        </div>
+        <div class="context-menu-divider" />
+        <div
+          class="context-menu-item"
+          :class="{ disabled: !canCloseMenuTab }"
+          @click="canCloseMenuTab && closeMenuTab()"
+        >
+          <el-icon><Close /></el-icon>
+          <span>关闭</span>
+        </div>
+      </div>
+    </el-popover>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Close, Plus, Files, Grid, Folder, FolderOpened } from '@element-plus/icons-vue'
+import { Close, Plus, Files, Film, Grid, Folder, FolderOpened } from '@element-plus/icons-vue'
 import { useFileStore } from '../stores/files'
 import { useAppStore } from '../stores/app'
+import { useLibraryStore } from '../stores/library'
 import { tabTitle, MAX_TABS, type TabState } from '../stores/browserTabs'
+import PinIcon from './PinIcon.vue'
 import { workspacePalette } from '../utils/workspaceColor'
-import { getItemDrag, hasItemDrag } from '../utils/dragItems'
+import { describeRoot } from '../utils/libraryDisplay'
+import { getItemDrag, hasItemDrag, itemDropEffect } from '../utils/dragItems'
 import { transferItems } from '../utils/itemTransfer'
 
 const fileStore = useFileStore()
 const appStore = useAppStore()
+const libraryStore = useLibraryStore()
 
 const scrollRef = ref<HTMLElement>()
 const atMax = computed(() => fileStore.tabList.length >= MAX_TABS)
+
+/** 标签页标题：媒体库里是「库名」或「库名：所在位置」，其余是目录式标题 */
+function titleOf(tab: TabState): string {
+  return tabTitle(tab, libraryStore.tabTitleOf)
+}
 
 /** 按浏览模式取图标，便于在标签页密集时快速区分 */
 function tabIcon(tab: TabState) {
@@ -82,6 +125,8 @@ function tabIcon(tab: TabState) {
       return Folder
     case 'explorer':
       return FolderOpened
+    case 'library':
+      return Film
     default:
       return Files
   }
@@ -89,6 +134,11 @@ function tabIcon(tab: TabState) {
 
 /** 悬停提示展示完整路径，标签宽度有限时用于确认具体位置 */
 function tabTooltip(tab: TabState): string {
+  if (tab.browseMode === 'library') {
+    const library = libraryStore.libraryById(tab.library.libraryId)
+    if (!library) return '媒体库'
+    return [`媒体库 · ${titleOf(tab)}`, ...library.roots.map(root => describeRoot(root, appStore.workspaces))].join('\n')
+  }
   if (tab.isGlobalView) return '全部工作区'
   return tab.currentFolderPath || tab.workspace || '新标签页'
 }
@@ -96,9 +146,9 @@ function tabTooltip(tab: TabState): string {
 // 主题切换时配色需整体重算，故依赖 appStore.isDark 而非读 CSS 变量
 const isDark = computed(() => appStore.isDark)
 
-/** 把工作区配色注入为局部 CSS 变量，样式表内按状态取用 */
+/** 把工作区配色注入为局部 CSS 变量，样式表内按状态取用；媒体库与工作区无关，用中性色 */
 function tabStyle(tab: TabState): Record<string, string> {
-  return paletteVars(tab.isGlobalView ? '' : tab.workspace)
+  return paletteVars(tab.isGlobalView || tab.browseMode === 'library' ? '' : tab.workspace)
 }
 
 /** + 按钮用空工作区对应的中性灰 */
@@ -131,14 +181,23 @@ async function handleTabKey(tabId: string, event: KeyboardEvent) {
   scrollRef.value?.querySelector<HTMLElement>(`[data-tab-id="${next.id}"]`)?.focus()
 }
 
+// 关闭按钮、中键、Delete 都走这里；固定的标签页由 closeTab 挡下（先取消固定才能关）
 function handleClose(tabId: string) {
   fileStore.closeTab(tabId)
 }
 
+/** 标签页已满的提示。几处同文案都带 grouping，短时间内接连触发只显示一条 */
+function warnTabLimit() {
+  ElMessage.warning({ message: `标签页数量已达上限（${MAX_TABS} 个），请先关闭部分标签页`, grouping: true })
+}
+
+// 固定的标签页要另开标签页却已经满了：store 不碰界面，只计数，这里给出提示
+watch(() => fileStore.tabLimitHits, warnTabLimit)
+
 // 新标签页默认落在当前工作区根目录
 function handleAdd() {
   if (atMax.value) {
-    ElMessage.warning(`标签页数量已达上限（${MAX_TABS} 个），请先关闭部分标签页`)
+    warnTabLimit()
     return
   }
   const ws = appStore.currentWorkspace || ''
@@ -147,6 +206,57 @@ function handleAdd() {
     isGlobalView: appStore.isGlobalView,
     currentFolderPath: ws,
   })
+}
+
+// ─── 右键菜单（CTX-05）：固定 / 取消固定、关闭 ─────────────────
+//
+// 右键不切换标签页：菜单只对被点的那个标签页生效。
+
+const tabMenuVisible = ref(false)
+const tabMenuTrigger = ref<HTMLElement>()
+const menuTabId = ref('')
+// 按 id 现取：菜单开着时标签页被关掉了就取不到，两项都不动作
+const menuTab = computed(() => fileStore.tabList.find(tab => tab.id === menuTabId.value))
+const canCloseMenuTab = computed(() => !!menuTab.value && !menuTab.value.pinned && fileStore.tabList.length > 1)
+// 菜单的定位锚点，第一次右键时才建：setup 阶段不碰 document（测试在 SSR 里直接跑 setup）
+let tabMenuAnchor: HTMLElement | null = null
+
+function closeTabMenu() {
+  tabMenuVisible.value = false
+}
+
+async function openTabMenu(tab: TabState, event: MouseEvent) {
+  // 先收起别处开着的右键菜单（本菜单开着时也先收起，见下）
+  window.dispatchEvent(new Event('close-context-menus'))
+  if (!tabMenuAnchor) {
+    tabMenuAnchor = document.createElement('div')
+    tabMenuAnchor.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;pointer-events:none'
+    document.body.appendChild(tabMenuAnchor)
+  }
+  // 菜单键、Shift+F10 唤出时坐标不可靠：落在标签页之外就贴着它的左下角
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const inside = event.clientX >= rect.left && event.clientX <= rect.right
+    && event.clientY >= rect.top && event.clientY <= rect.bottom
+  tabMenuAnchor.style.left = `${inside ? event.clientX : rect.left}px`
+  tabMenuAnchor.style.top = `${inside ? event.clientY : rect.bottom}px`
+  menuTabId.value = tab.id
+  tabMenuTrigger.value = tabMenuAnchor
+  // 菜单开着时右键另一个标签页：锚点还是同一个元素，只改坐标弹层不会重新定位。
+  // 等上面的收起先落地一拍再打开，弹层按新位置重新进场（event.currentTarget 在 await 之后为空，坐标已在上面取完）
+  await nextTick()
+  tabMenuVisible.value = true
+}
+
+function toggleMenuTabPinned() {
+  const tab = menuTab.value
+  if (tab) fileStore.setTabPinned(tab.id, !tab.pinned)
+  closeTabMenu()
+}
+
+function closeMenuTab() {
+  const tab = menuTab.value
+  closeTabMenu()
+  if (tab) fileStore.closeTab(tab.id)
 }
 
 // ─── 拖拽悬停切换标签页 ─────────────────────────────────────
@@ -212,7 +322,7 @@ function handleWindowDragOver(event: DragEvent) {
   // 否则浏览器判定此处不可放置，光标显示禁止符
   event.preventDefault()
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = event.ctrlKey || event.metaKey ? 'copy' : 'move'
+    event.dataTransfer.dropEffect = itemDropEffect(event)
   }
 
   if (dropHoverTabId.value === tabId) return
@@ -247,6 +357,11 @@ async function handleWindowDrop(event: DragEvent) {
 
   const tab = fileStore.tabList.find((t) => t.id === tabId)
   if (!tab) return
+  // 媒体库视角不是目录，没有地方放文件
+  if (tab.browseMode === 'library') {
+    ElMessage.warning('媒体库标签页不是目录，不能把文件放到这里')
+    return
+  }
 
   // 目标目录取该标签页当前所在层级；all/tree 等无目录层级的模式下退回工作区根
   const targetPath = tab.currentFolderPath || tab.workspace
@@ -275,13 +390,18 @@ onMounted(() => {
   window.addEventListener('dragover', handleWindowDragOver, true)
   window.addEventListener('drop', handleWindowDrop, true)
   window.addEventListener('dragend', cancelHoverSwitch, true)
+  window.addEventListener('close-context-menus', closeTabMenu)
 })
 
 onUnmounted(() => {
   window.removeEventListener('dragover', handleWindowDragOver, true)
   window.removeEventListener('drop', handleWindowDrop, true)
   window.removeEventListener('dragend', cancelHoverSwitch, true)
+  window.removeEventListener('close-context-menus', closeTabMenu)
   if (hoverTimer !== null) clearTimeout(hoverTimer)
+  // 清理右键菜单锚点 DOM，避免组件多次挂载残留
+  tabMenuAnchor?.remove()
+  tabMenuAnchor = null
 })
 
 /**
@@ -466,6 +586,25 @@ watch(
   background: rgba(0, 0, 0, 0.12) !important;
 }
 
+/*
+ * 固定标志：左上角的小图钉，整个落在标签盒子里面（不向外探出，也不碰到 14px 起的模式图标）。
+ * 颜色跟标签页文字走：激活态、深浅主题与工作区配色都由 .tab-item 的 color 决定。
+ */
+.tab-pin {
+  position: absolute;
+  top: 3px;
+  left: 4px;
+  display: grid;
+  line-height: 1;
+  opacity: 0.85;
+  /* 不挡点击、悬停提示与拖拽落点 */
+  pointer-events: none;
+}
+
+.tab-item.active .tab-pin {
+  opacity: 1;
+}
+
 /* + 按钮：与标签同高同形，仅更窄，视觉上像一个空标签 */
 .tab-add {
   position: relative;
@@ -540,5 +679,36 @@ watch(
 /* 其余标签平滑让位 */
 .tab-move {
   transition: transform 0.24s ease;
+}
+
+/* ─── 右键菜单（弹层内容带着本组件的 scoped 标记，外壳的内边距由全局 .context-menu-popover 去掉） ─── */
+.context-menu {
+  padding: 4px 0;
+}
+
+.context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  border-radius: 6px;
+  transition: background-color 0.15s;
+}
+
+.context-menu-item:hover:not(.disabled) {
+  background-color: var(--color-bg-secondary);
+}
+
+.context-menu-item.disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.context-menu-divider {
+  height: 1px;
+  background-color: var(--color-border);
+  margin: 4px 0;
 }
 </style>

@@ -3,9 +3,12 @@
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+# 拖入复制时还没收完整的临时文件（见 app/api/file_upload.py）
+UPLOAD_PART_SUFFIX = ".taghive-part"
+
 IGNORED_PATTERNS = (".taghive", "sidecar.log", "*.db", "*.sqlite", "*.sqlite3",
                     "__pycache__", "*.pyc", ".git", ".idea", ".vscode",
-                    "node_modules", ".pytest_cache")
+                    "node_modules", ".pytest_cache", f"*{UPLOAD_PART_SUFFIX}")
 
 
 def should_ignore(path: Path, root: Path | None = None) -> bool:

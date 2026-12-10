@@ -9,6 +9,7 @@ mod instance;
 mod window_bounds;
 mod window_state;
 mod shell_open;
+mod clipboard;
 use sidecar::PythonSidecar;
 
 /// 应用状态
@@ -500,6 +501,8 @@ pub fn run() {
             open_file_dialog,
             write_binary_file,
             read_binary_file,
+            clipboard::read_clipboard_files,
+            clipboard::clear_clipboard,
         ])
         .setup(|app| {
             // 获取应用数据目录

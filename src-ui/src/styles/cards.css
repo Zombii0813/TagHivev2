@@ -1,0 +1,214 @@
+/* ===== 网格卡片的共用外观 =====
+ * UI-08-03 文件卡片（FileCard.vue）、UI-08-06 目录卡片（FolderCard.vue）与 UI-08-15 媒体卡片（MediaCard.vue）共用这一套：
+ * 卡片本身透明无框，圆角与阴影画在封面上；悬停时封面上浮并带光晕；选中时整张卡片是浅色底，
+ * 详情栏正在显示的那一项（.active）描边加深；勾选角标在封面左上角。
+ * 封面图取原比例缩略图（utils/cardLayout.ts 的 GRID_COVER_SIZE），object-fit: cover 填满封面框、居中裁剪。
+ * 封面只出现“占位→图”或“旧图→新图”两种变化（composables/useCoverSwap.ts）：换图时旧图垫底，
+ * 缓存命中时不淡入，不在占位与真图之间来回切换。
+ * 内边距与区块间隔由组件内联样式从 utils/cardLayout.ts 取，行高计算只有一个来源，这里不写。
+ * 所有规则都挂在 .th-card 下，没有挂这个类的卡片（取值墙等）不受影响。
+ * 目录卡片的封面内容（自定义封面或 2x2 拼图）由 FolderCover.vue 自己排版，这里只管封面框。 */
+
+.th-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  /* 不过渡宽高：宽高由卡片大小滑块实时驱动，过渡宽高会让拖动时卡片滞后。
+     transform 与 box-shadow 只在拖标签到卡片上时变化（BrowserView 的拖放反馈），让它跟着平滑一下 */
+  transition:
+    background-color var(--motion-base) var(--ease-standard),
+    border-color var(--motion-fast) ease,
+    transform var(--motion-base) var(--ease-out),
+    box-shadow var(--motion-base) var(--ease-standard);
+}
+
+.th-card.selected {
+  background: var(--color-accent-light);
+  border-color: color-mix(in srgb, var(--color-accent) 40%, transparent);
+}
+
+.th-card.active {
+  background: var(--color-accent-light);
+  border-color: var(--color-accent);
+}
+
+/* 封面框：尺寸由组件给出（文件卡片方形，媒体卡片按卡片样式的比例：2:3、16:9、3:4、4:3、1:1）。
+   封面没就绪时它就是占位框：渐变底、阴影与图标；就绪后图片铺满整个框 */
+.th-card .cover {
+  position: relative;
+  flex-shrink: 0;
+  overflow: hidden;
+  border-radius: 10px;
+  background: linear-gradient(160deg, var(--color-bg-tertiary), var(--color-bg-secondary));
+  box-shadow: var(--shadow-md);
+  transition:
+    box-shadow var(--motion-base) var(--ease-standard),
+    translate var(--motion-base) var(--ease-out);
+}
+
+/* 悬停：封面上浮并带光晕（图片本身不缩放） */
+.th-card:hover .cover {
+  box-shadow: var(--shadow-xl), var(--shadow-glow);
+  translate: 0 -2px;
+}
+
+/* 刚被定位到的那张闪一下（UI-07 的「定位」、媒体库的「随便挑一部」；类名由卡片按 filePulse.ts 的注入加上）。
+   作用在封面框上；类名不用 pulse：index.css 里有同名的全局无限闪烁动画 */
+.th-card.pick-pulse .cover {
+  animation: th-pick-pulse 900ms var(--ease-out);
+}
+
+@keyframes th-pick-pulse {
+  0% {
+    scale: 0.94;
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent) 70%, transparent);
+  }
+  45% {
+    scale: 1.03;
+  }
+  100% {
+    scale: 1;
+    box-shadow: 0 0 0 18px transparent;
+  }
+}
+
+/* 减少动态效果时动画被全局规则压掉（index.css），改用一圈静态描边，随类名保留约 1 秒 */
+@media (prefers-reduced-motion: reduce) {
+  .th-card.pick-pulse .cover {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+}
+
+/* 封面图：原比例缩略图按比例缩放后填满封面框，居中裁剪，不留空白、没有深色边。
+   不写 image-rendering：放大是常态，crisp-edges 会让画面出现锯齿 */
+.th-card .cover > img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0;
+  transition: opacity var(--motion-slow) var(--ease-standard);
+}
+
+.th-card .cover > img.ready {
+  opacity: 1;
+}
+
+/* 缓存命中时不淡入：重新出现的卡片（滚动回收、列数变化、列表刷新）直接显示，免得每次都闪一下 */
+.th-card .cover > img.instant {
+  transition: none;
+}
+
+/* 换图时垫在下面的上一张图（composables/useCoverSwap.ts）：在 DOM 里排在主图之前，层叠在主图之下；
+   新图淡入完成前一直不透明，之后撤掉，中间不退回占位 */
+.th-card .cover > img.cover-stale {
+  opacity: 1;
+  transition: none;
+  pointer-events: none;
+}
+
+/* 封面还没出来、出不来、或者这类文件本来就没有画面时的占位 */
+.th-card .cover-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 10px;
+  color: var(--color-text-tertiary);
+  text-align: center;
+}
+
+.th-card .cover-retry {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--color-accent);
+}
+
+.th-card .cover-retry:hover {
+  background: var(--color-accent-light);
+}
+
+/* 封面左上角的勾选角标：悬停时出现，已选中或多选模式下常驻 */
+.th-card .card-check {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  border-radius: 6px;
+  background: rgba(15, 15, 26, 0.38);
+  color: transparent;
+  opacity: 0;
+  transition:
+    opacity var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease;
+}
+
+.th-card:hover .card-check,
+.th-card.multi-select .card-check {
+  opacity: 1;
+}
+
+.th-card .card-check.checked {
+  opacity: 1;
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: #fff;
+}
+
+.th-card .check-icon {
+  width: 12px;
+  height: 12px;
+}
+
+/* 勾选时对勾带轻微回弹弹出 */
+.th-card .card-check.checked .check-icon {
+  animation: th-pop-in var(--motion-base) var(--ease-spring);
+}
+
+/* 标题：文件卡片一行省略，媒体卡片最多两行（行数由组件自己决定） */
+.th-card .card-title {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--color-text-primary);
+  overflow: hidden;
+}
+
+/* 信息行：与标题的间隔由卡片的 gap 给出，这里往回收一半 */
+.th-card .card-meta {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: -4px;
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}

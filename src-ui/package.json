@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "test:review": "node tests/review-regressions.mjs"
+    "test:review": "node tests/review-regressions.mjs",
+    "test:library": "node tests/media-library.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.11.1",

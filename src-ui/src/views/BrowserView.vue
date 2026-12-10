@@ -2,10 +2,14 @@
   <div
     class="browser-view"
     :class="{ 'external-drop-active': externalDropActive }"
-    @dragenter.prevent="handleExternalDragEnter"
-    @dragover.prevent="handleExternalDragOver"
-    @dragleave="handleExternalDragLeave"
-    @drop.prevent="handleExternalDrop"
+    :data-drop-hint="externalDropHint"
+    @dragenter.capture="handleExternalDragOver"
+    @dragover.capture="handleExternalDragOver"
+    @dragleave.capture="handleExternalDragLeave"
+    @drop.capture="handleExternalDrop"
+    @dragenter.prevent="handleTagDragOver"
+    @dragover.prevent="handleTagDragOver"
+    @drop.prevent="clearDropIndicators"
   >
     <!-- 空状态：无工作区时显示引导 -->
     <div v-if="appStore.workspaces.length === 0" class="empty-state-container">
@@ -243,16 +247,26 @@
         >
           <div v-if="lasso.active" class="lasso-rect" :style="lassoStyle" />
 
-          <!-- 子目录网格 -->
-          <div v-if="fileStore.childDirs.length" class="explorer-grid" role="listbox" aria-label="文件" aria-multiselectable="true" :style="explorerGridStyle">
+          <!-- 子目录网格：单击（延迟一点，双击进入时取消）选中目录并在详情栏显示目录详情（UI-09-07），
+               双击或回车进入；目录与文件的选择互斥，目录不计入批量操作 -->
+          <div v-if="fileStore.childDirs.length" class="explorer-grid" role="listbox" aria-label="目录" :style="explorerGridStyle">
             <div
               v-for="dir in fileStore.childDirs"
               :key="dir.path"
               class="explorer-dir-cell"
+              :data-flip-key="`d:${dir.path}`"
+              :data-dir-path="dir.path"
+              role="option"
+              :aria-label="dir.name"
+              :aria-selected="fileStore.activeFolder?.path === dir.path"
+              :tabindex="dirTabIndex(dir)"
+              @keydown="handleDirKey(dir, $event)"
             >
               <FolderCard
                 :dir="dir"
                 :size="gridItemWidth"
+                :selected="fileStore.activeFolder?.path === dir.path"
+                @select="handleFolderClick"
                 @open="handleExplorerOpenDir"
                 @contextmenu="handleDirContextMenu"
                 @item-drop="handleExplorerDirDrop"
@@ -274,11 +288,12 @@
               :key="file.id"
               class="explorer-file-cell"
               :data-file-id="file.id"
+              :data-flip-key="`f:${file.id}`"
               role="option"
               :aria-label="file.name"
               :aria-selected="fileStore.selectedIds.has(file.id)"
               :tabindex="fileTabIndex(file.id)"
-              @keydown="handleFileKey(file, $event)"
+              @keydown="onExplorerFileKey(file, $event)"
               draggable="true"
               @dragstart="handleFileDragStart(file, $event)"
               @dragend="handleItemDragEnd"
@@ -286,6 +301,7 @@
               <FileCard
                 :file="file"
                 :selected="fileStore.selectedIds.has(file.id)"
+                :active="fileStore.activeId === file.id"
                 :multi-select="multiSelectMode"
                 :size="gridItemWidth"
                 @click="handleFileClick(file.id, $event)"
@@ -314,6 +330,65 @@
           </div>
         </div>
       </div>
+    </template>
+
+    <!-- 媒体库模式：维度条在上，下面是取值墙，或者媒体卡片的文件区。
+         全局视图、库列表还在路上、还没有库这几种情况由 LibraryView 自己给出空状态 -->
+    <template v-else-if="fileStore.browseMode === 'library'">
+      <LibraryView>
+        <!-- 维度条右端：在当前筛出来的结果里随机挑一个 -->
+        <template #rail-actions>
+          <button
+            type="button"
+            class="rail-action"
+            :disabled="!canPickRandom || pickingRandom"
+            :aria-label="`随便挑一${libraryText.unit}`"
+            :title="`在当前结果里随机挑一${libraryText.unit}`"
+            @click="pickRandomFile"
+          >
+            <svg class="rail-action-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M16 3h5v5" /><path d="M4 20 21 3" /><path d="M21 16v5h-5" /><path d="m15 15 6 6" /><path d="m4 4 5 5" />
+            </svg>
+            <span>随便挑一{{ libraryText.unit }}</span>
+          </button>
+        </template>
+        <div ref="scrollerRef" class="scroller-container" @mousedown="handleGridMouseDown">
+          <div v-if="lasso.active" class="lasso-rect" :style="lassoStyle" />
+          <FileScrollerArea
+            ref="scrollerAreaRef"
+            :view-mode="fileStore.viewMode"
+            :files="fileStore.files"
+            :grid-rows="gridRows"
+            :grid-item-height="gridItemHeight"
+            :grid-item-width="gridItemWidth"
+            :grid-row-style="gridRowStyle"
+            :grid-cell-style="gridCellStyle"
+            :selected-ids="fileStore.selectedIds"
+            :multi-select-mode="multiSelectMode"
+            :active-drop-file-id="activeDropFileId"
+            :drag-tag-meta="dragTagMeta"
+            :list-badge-modifier="true"
+            :card-variant="libraryCardStyle ?? 'file'"
+            @file-click="handleFileClick"
+            @file-dblclick="handleFileDblClick"
+            @file-contextmenu="handleFileContextMenu"
+            @file-drag-over="handleFileDragOver"
+            @file-drag-leave="handleFileDragLeave"
+            @file-drop="handleFileDrop"
+            @checkbox-click="handleCheckboxClick"
+            @load-more="handleLoadMore"
+          >
+            <!-- 取值页头、未整理维度芯片、交叉筛选条与空结果说明都跟着列表一起滚动 -->
+            <template #before><LibraryListHead /></template>
+            <template #after><LibraryListEmpty /></template>
+          </FileScrollerArea>
+
+          <div v-if="fileStore.hasMore && fileStore.isLoading" class="load-more library-load-more">
+            <el-icon class="loading-icon"><Loading /></el-icon>
+            <span>加载中...</span>
+          </div>
+        </div>
+      </LibraryView>
     </template>
 
     <!-- 文件列表（all 模式） -->
@@ -373,14 +448,17 @@
           <el-icon><Edit /></el-icon>
           <span>重命名</span>
         </div>
-        <div class="context-menu-item" @click="openMoveDialog()">
-          <el-icon><FolderOpened /></el-icon>
-          <span>移动到...</span>
-        </div>
-        <div class="context-menu-item" @click="openCopyDialog()">
-          <el-icon><CopyDocument /></el-icon>
-          <span>复制到...</span>
-        </div>
+        <!-- 媒体库视角下不提供移动、复制：媒体库不属于任何工作区 -->
+        <template v-if="!inLibraryView">
+          <div class="context-menu-item" @click="openMoveDialog()">
+            <el-icon><FolderOpened /></el-icon>
+            <span>移动到...</span>
+          </div>
+          <div class="context-menu-item" @click="openCopyDialog()">
+            <el-icon><CopyDocument /></el-icon>
+            <span>复制到...</span>
+          </div>
+        </template>
         <div
           class="context-menu-item"
           :class="{ disabled: contextMenuTargetIds.length !== 1 }"
@@ -388,6 +466,16 @@
         >
           <el-icon><Search /></el-icon>
           <span>在资源管理器中显示</span>
+        </div>
+        <!-- 媒体库视角：新开一个工作区视角的标签页，进到文件所在目录并选中它 -->
+        <div
+          v-if="inLibraryView"
+          class="context-menu-item"
+          :class="{ disabled: contextMenuTargetIds.length !== 1 }"
+          @click="contextMenuTargetIds.length === 1 && showInWorkspace()"
+        >
+          <el-icon><Position /></el-icon>
+          <span>在工作区中显示</span>
         </div>
         <div class="context-menu-divider" />
         <div class="context-menu-item delete" @click="deleteContextMenuFiles()">
@@ -408,47 +496,23 @@
       popper-class="context-menu-popover"
       @update:visible="(val: boolean) => { if (!val) dirContextMenuVisible = false }"
     >
+      <!-- 封面命令本身在详情栏的目录详情区（UI-09-07）里；这里的「更换封面…」选中目录并打开详情栏 -->
       <div class="context-menu">
-        <div class="context-menu-item" @click="chooseCoverFromFolder()">
-          <el-icon><Picture /></el-icon>
-          <span>用目录内文件设为封面</span>
-        </div>
-        <div class="context-menu-item" @click="chooseCoverFromLocal()">
+        <div class="context-menu-item" @click="openContextDir()">
           <el-icon><FolderOpened /></el-icon>
-          <span>选择本地图片设为封面</span>
+          <span>打开</span>
         </div>
-        <div
-          v-if="contextMenuTargetDir?.cover_path"
-          class="context-menu-item"
-          @click="clearDirCover()"
-        >
-          <el-icon><Delete /></el-icon>
-          <span>清除自定义封面</span>
+        <div class="context-menu-item" @click="showDirInExplorer()">
+          <el-icon><Search /></el-icon>
+          <span>在资源管理器中显示</span>
+        </div>
+        <div class="context-menu-divider" />
+        <div class="context-menu-item" @click="openDirCoverSettings()">
+          <el-icon><Picture /></el-icon>
+          <span>更换封面…</span>
         </div>
       </div>
     </el-popover>
-
-    <!-- 目录封面选择器：从目录内媒体文件中挑选 -->
-    <el-dialog
-      v-model="showCoverPicker"
-      :title="coverPickerDir ? `选择「${coverPickerDir.name}」的封面` : '选择封面'"
-      width="640px"
-      append-to-body
-      destroy-on-close
-    >
-      <div class="cover-picker-grid">
-        <div
-          v-for="file in coverPickerFiles"
-          :key="file.id"
-          class="cover-picker-cell"
-          :title="file.name"
-          @click="selectCoverFile(file)"
-        >
-          <img :src="coverPickerThumb(file.id)" loading="lazy" draggable="false" />
-          <span class="cover-picker-name">{{ file.name }}</span>
-        </div>
-      </div>
-    </el-dialog>
 
     <!-- 重命名对话框 -->
     <el-dialog
@@ -604,29 +668,38 @@
       </template>
     </el-dialog>
 
-    <!-- 原有拖拽导入对话框 -->
+    <!-- 外部拖入或粘贴（全部文件模式）：选择复制（剪切时移动）到哪个目录 -->
     <el-dialog
       v-model="showImportDialog"
-      title="选择移动目标目录"
+      :title="importIsMove ? '选择移动目标目录' : '选择复制目标目录'"
       width="680px"
       destroy-on-close
       class="import-target-dialog"
+      :show-close="!importRunning"
+      :close-on-click-modal="!importRunning"
+      :close-on-press-escape="!importRunning"
+      @closed="pendingImport = null"
     >
-      <div class="import-dialog-body">
+      <div class="import-dialog-body" :class="{ 'is-importing': importRunning }">
         <div class="import-dialog-hero">
           <div>
             <div class="import-dialog-title-row">
-              <span class="import-dialog-title">拖入文件准备移动</span>
-              <span class="import-dialog-count">{{ pendingImportPaths.length }} 个文件</span>
+              <span class="import-dialog-title">{{ importDialogHeading }}</span>
+              <span class="import-dialog-count">{{ pendingImportSummary }}</span>
             </div>
             <p class="import-dialog-description">
-              请选择工作区中的目标目录，确认后会将拖入文件移动到该位置。
+              {{ importIsMove ? '原位置的项目会移到这里；同名时自动改名，不覆盖。' : '原文件保留；目标目录里有同名项目时自动改名，不覆盖。' }}
             </p>
           </div>
           <div class="import-dialog-workspace">
             <span class="workspace-label">工作区</span>
             <strong>{{ getFolderDisplayName(appStore.currentWorkspace || '') }}</strong>
           </div>
+        </div>
+
+        <div v-if="importRunning" class="import-progress" role="status">
+          <el-progress :percentage="importPercent" :stroke-width="8" :show-text="false" />
+          <span class="import-progress-text">{{ importProgress.done }} / {{ importProgress.total }}</span>
         </div>
 
         <div class="import-target-summary-card">
@@ -696,7 +769,7 @@
                   <span class="import-tree-name">{{ data.name }}</span>
                   <span class="import-tree-meta">{{ getRelativeImportPath(data.path) }}</span>
                 </div>
-                <span class="import-tree-badge">{{ data.file_count }} 文件</span>
+                <span class="import-tree-badge">{{ directFileCount(data) }} 文件</span>
               </div>
             </template>
           </el-tree>
@@ -706,62 +779,99 @@
       </div>
 
       <template #footer>
-        <el-button @click="closeImportDialog">取消</el-button>
+        <el-button v-if="importRunning" @click="cancelExternalImport">{{ importIsMove ? '取消移动' : '取消复制' }}</el-button>
+        <el-button v-else @click="closeImportDialog">取消</el-button>
         <el-button
           type="primary"
-          :disabled="!selectedImportTarget || !pendingImportPaths.length || importSubmitting"
-          :loading="importSubmitting"
+          :disabled="!selectedImportTarget || !pendingImport || importRunning"
+          :loading="importRunning"
           @click="confirmImportToSelectedDirectory"
         >
-          确认移动
+          {{ importIsMove ? '移动' : '复制' }}
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- UI-08-18 直接复制进度条：非全部文件模式下拖入或粘贴直接复制（剪切时移动）进当前目录时显示 -->
+    <ImportProgressBar
+      v-if="showImportProgressBar"
+      :mode="importMode"
+      :done="importProgress.done"
+      :total="importProgress.total"
+      :percent="importPercent"
+      @cancel="cancelExternalImport"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, watch, ref, onUnmounted, nextTick } from 'vue'
+import { computed, h, onMounted, provide, watch, ref, shallowRef, onUnmounted, nextTick } from 'vue'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import { invoke } from '@tauri-apps/api/core'
 import { writeErrorMessage } from '../api/client'
 import { useAppStore } from '../stores/app'
-import { useFileStore } from '../stores/files'
-import { useTagStore } from '../stores/tags'
+import { useFileStore, type LocateOptions } from '../stores/files'
+import { isFacetTag, useTagStore } from '../stores/tags'
 import FileScrollerArea from '../components/FileScrollerArea.vue'
+import { FILE_PULSE_KEY } from '../components/filePulse'
 import { useFileNavigation } from '../composables/useFileNavigation'
+import { centeredScrollTop, pickLocateTarget, type LocateBox, type LocateViewport } from '../utils/locate'
 import { fileNameError } from '../utils/fileNames'
+import { directFileCount } from '../utils/folderCount'
 import { fadeInElement } from '../utils/motion'
+import {
+  anchoredScrollTop, captureFlipRects, isSnapshotFresh, onBeforeLayoutShift, pickFlipAnchor, playFlip, retargetFlip,
+  type FlipSnapshot,
+} from '../utils/layoutFlip'
 import FileCard from '../components/FileCard.vue'
 import FolderCard from '../components/FolderCard.vue'
 import HoneycombTree from '../components/HoneycombTree.vue'
 import FolderTreePanel from '../components/FolderTreePanel.vue'
 import EmptyState from '../components/EmptyState.vue'
-import type { FileSummary, FolderNode, ChildDir } from '../types'
+import ImportProgressBar from '../components/ImportProgressBar.vue'
+import LibraryView from '../components/library/LibraryView.vue'
+import LibraryListHead from '../components/library/LibraryListHead.vue'
+import LibraryListEmpty from '../components/library/LibraryListEmpty.vue'
+import { useLibraryStore } from '../stores/library'
+import { isLibraryWall } from '../stores/browserTabs'
+import { fileStem, libraryWording, mediaCardHeight, mediaCardWidth } from '../utils/libraryDisplay'
+import { fileCardHeight } from '../utils/cardLayout'
+import type { CardStyle, FileSummary, FolderNode, FolderTree, ChildDir } from '../types'
 import { fileApi } from '../api/files'
 import { folderApi } from '../api/folders'
-import { thumbnailApi } from '../api/thumbnails'
 import { wsClient } from '../api/websocket'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Loading, Edit, Delete, FolderOpened, CopyDocument, Search, ArrowRight, Picture } from '@element-plus/icons-vue'
+import { Loading, Edit, Delete, FolderOpened, CopyDocument, Search, ArrowRight, Picture, Position } from '@element-plus/icons-vue'
 import type { ElTree } from 'element-plus'
-import { getDraggedTagId, getDroppedFilePaths, hasExternalFiles, hasTagDrag, isTagDragInProgress, clearTagDragState, getDragMeta } from '../utils/drag'
-import { setItemDragData, clearItemDragState, getItemDrag, hasItemDrag } from '../utils/dragItems'
+import { getDraggedTagId, hasTagDrag, isTagDragInProgress, clearTagDragState, getDragMeta } from '../utils/drag'
+import {
+  collectDroppedItems, isExternalFileDrag, pastedFileItems, planToDroppedItems,
+  type DroppedItems, type ImportSource,
+} from '../utils/externalDrop'
+import { useExternalImport, type ImportOutcome, type MoveOutcome } from '../composables/useExternalImport'
+import { setItemDragData, clearItemDragState, getItemDrag, hasItemDrag, itemDropEffect } from '../utils/dragItems'
 import { transferItems } from '../utils/itemTransfer'
+import { isTauriEnv } from '../utils/imageSave'
 import type { TagDragMeta } from '../utils/drag'
 
 
 const appStore = useAppStore()
 const fileStore = useFileStore()
 const tagStore = useTagStore()
+const libraryStore = useLibraryStore()
 const emit = defineEmits<{ 'delete-selected': [files?: FileSummary[]] }>()
 
 const scrollerRef = ref<HTMLElement | null>(null)
-// 虚拟滚动区（all/folder/tree 模式）实例，用于存取其内部滚动位置。
-// 五处模板分支互斥挂载，同时只有一个存活，故共用同名 ref。
+// 虚拟滚动区（all/folder/tree/library 模式）实例，用于存取其内部滚动位置。
+// 六处模板分支互斥挂载，同时只有一个存活，故共用同名 ref。
+// 媒体库停在取值墙上时没有文件区，两个 ref 都为空。
 const scrollerAreaRef = ref<{
   getScrollTop: () => number
-  setScrollTop: (top: number) => void
+  setScrollTop: (top: number, options?: { sync?: boolean }) => void
+  scrollToFile: (index: number) => void
+  getBeforeHeight: () => number
+  getRowGeometry: () => { top: number; rowHeight: number; columns: number; inset: number } | null
+  getViewport: () => LocateViewport | null
 } | null>(null)
 // explorer 模式触底加载哨兵元素（普通滚动容器，无虚拟滚动的 scroll-end 事件）
 const explorerSentinel = ref<HTMLElement | null>(null)
@@ -770,16 +880,31 @@ const containerWidth = ref(0)
 const activeDropFileId = ref<number | null>(null)
 const dragTagMeta = ref<TagDragMeta | null>(null)
 const externalDropActive = ref(false)
-const pendingImportPaths = ref<string[]>([])
+// 外部拖入或粘贴后等待选目录的内容；File 对象不需要响应式代理
+const pendingImport = shallowRef<DroppedItems | null>(null)
+// 等待选目录的内容从哪来：拖入、粘贴复制的、粘贴剪切的
+const pendingImportSource = ref<ImportSource>('drop')
 const showImportDialog = ref(false)
 const importTreeLoading = ref(false)
-const importSubmitting = ref(false)
+// DLG-08 目录树根节点（工作区根目录）的文件数：total 含各级子目录，direct 只算根目录当前层级（界面显示 direct）
+const importRootFileCount = ref({ total: 0, direct: 0 })
+// 正在读剪贴板、展开粘贴内容：这期间不接收新的粘贴与拖入
+const pasteReading = ref(false)
+// 正在读拖入的文件与目录结构：这期间同样不接收新的拖入与粘贴
+const dropReading = ref(false)
+const {
+  running: importRunning,
+  mode: importMode,
+  progress: importProgress,
+  run: runExternalImport,
+  runMove: runClipboardMove,
+  cancel: cancelExternalImport,
+} = useExternalImport()
 const creatingFolder = ref(false)
 const showCreateFolderInline = ref(false)
 const newFolderName = ref('')
 const importFolderTree = ref<FolderNode[]>([])
 const selectedImportTarget = ref('')
-const lastHandledExternalDropSignature = ref('')
 const importTreeRef = ref<InstanceType<typeof ElTree> | null>(null)
 
 // 文件右键菜单状态
@@ -792,11 +917,6 @@ const contextMenuTargetFile = ref<FileSummary | null>(null)
 const dirContextMenuVisible = ref(false)
 const dirContextMenuTrigger = ref<HTMLElement>()
 const contextMenuTargetDir = ref<ChildDir | null>(null)
-
-// 目录封面选择器（从目录内媒体文件中挑选）
-const showCoverPicker = ref(false)
-const coverPickerDir = ref<ChildDir | null>(null)
-const coverPickerFiles = ref<FileSummary[]>([])
 
 // 右键菜单锚点（单例，始终存在于 DOM，避免删除时闪烁）
 const fileContextMenuAnchor = (() => {
@@ -829,6 +949,10 @@ const fileOpTreeRef = ref<InstanceType<typeof ElTree> | null>(null)
 // 文件夹来源：非空时表示本次移动/复制的对象是一个文件夹（其路径），否则为文件
 const fileOpFolderSource = ref<string | null>(null)
 const fileOpFolderSourceWs = ref<string>('')
+// 移动/复制弹窗目录树根节点（工作区根目录）的文件数
+const fileOpRootFileCount = ref(0)
+// DLG-07 根节点当前层级的文件数（DLG-07 仍显示累计数，此值只为补全节点字段）
+const fileOpRootDirectFileCount = ref(0)
 
 const currentImportDirectory = computed(() => {
   if (
@@ -839,6 +963,109 @@ const currentImportDirectory = computed(() => {
     return fileStore.currentFolderPath || appStore.currentWorkspace
   }
   return appStore.currentWorkspace
+})
+
+/** 当前标签页停在媒体库视角：这里不能复制文件（外部拖入、粘贴、右键“复制到…”、按住 Ctrl 拖放都不行） */
+const inLibraryView = computed(() => fileStore.browseMode === 'library')
+
+/**
+ * 拖入或粘贴时是否先弹 DLG-08 选目录：只有「全部文件」模式没有「当前目录」可言，要让用户选；
+ * 蜂巢导航、文件夹树窗、资源管理器直接复制进当前浏览的目录。
+ */
+const importPromptsTarget = computed(() => fileStore.browseMode === 'all')
+
+/** 选目录、移动复制或重命名弹窗开着 */
+const fileDialogsOpen = computed(() =>
+  showImportDialog.value || showFileOpDialog.value || showRenameDialog.value
+)
+
+/**
+ * 外部文件拖入（以及粘贴）此刻不接收：媒体库不属于任何工作区，没有可以复制进去的目录；
+ * 已经开着选目录、移动复制或重命名弹窗，或者正在复制、正在读剪贴板或拖入内容时也不再接新的。
+ */
+const externalDropBlocked = computed(() =>
+  inLibraryView.value
+  || fileDialogsOpen.value
+  || importRunning.value || pasteReading.value || dropReading.value
+)
+
+/**
+ * 非全部文件模式下拖入、粘贴的目标工作区：当前工作区；全局视图（没有当前工作区）下
+ * 蜂巢导航、文件夹树窗、资源管理器停在某个工作区里的目录时，取这个目录所在的工作区。
+ * 全局视图停在根层级（列出各工作区）时推不出，为空。
+ */
+const importWorkspace = computed<string | null>(() => {
+  if (appStore.currentWorkspace) return appStore.currentWorkspace
+  if (importPromptsTarget.value || inLibraryView.value) return null
+  const folder = fileStore.currentFolderPath
+  return (folder && findOwnerWorkspace(folder)) || null
+})
+
+/**
+ * 此刻拖入或粘贴缺少目标时的提示；有目标时为空串。
+ * 全部文件模式要在当前工作区里选目录；其他模式复制进当前目录，全局视图下要先进入某个目录。
+ *
+ * @param source 来源：拖入或粘贴（复制、剪切）
+ * @returns 提示文案
+ */
+function importTargetWarning(source: ImportSource): string {
+  const isDrop = source === 'drop'
+  if (importPromptsTarget.value) {
+    return appStore.currentWorkspace ? '' : isDrop ? '先进入一个工作区再拖入文件' : '先进入一个工作区再粘贴'
+  }
+  return importWorkspace.value ? '' : isDrop ? '先进入一个目录再拖入' : '先进入一个目录再粘贴'
+}
+
+/** UI-08-18 直接复制进度条：在复制且没有开着 DLG-08（弹窗里有自己的进度） */
+const showImportProgressBar = computed(() => importRunning.value && !showImportDialog.value)
+
+/**
+ * UI-08-10 拖入高亮的文案：全部文件模式下松开后选目录，其他模式直接复制进当前目录；
+ * 全局视图停在根层级、推不出目标目录时写明要先进入目录（此时拒收，见 handleExternalDragOver）。
+ */
+const externalDropHint = computed(() => {
+  if (importPromptsTarget.value) return '松开后选择复制到的目录'
+  const target = currentImportDirectory.value || importWorkspace.value
+  if (!target) return '先进入一个目录再拖入'
+  return `松开后复制到「${getFolderDisplayName(target)}」`
+})
+
+/** 非全部文件模式下推不出拖入的目标目录：拒收（禁止图标），高亮里写明原因 */
+const externalDropTargetMissing = computed(() =>
+  !importPromptsTarget.value && !(currentImportDirectory.value || importWorkspace.value)
+)
+
+/** DLG-08 用于剪切粘贴：按移动的说法写标题、说明与按钮 */
+const importIsMove = computed(() => pendingImportSource.value === 'cut')
+
+/** DLG-08 标题行：按来源区分拖入、粘贴复制、剪切 */
+const importDialogHeading = computed(() => ({
+  drop: '复制拖入的文件',
+  paste: '粘贴复制的文件',
+  cut: '移动剪切的文件',
+})[pendingImportSource.value])
+
+/** 拖入弹窗里的数量：「3 个文件 · 2 个目录」；剪切时数顶层项目 */
+const pendingImportSummary = computed(() => {
+  const items = pendingImport.value
+  if (!items) return ''
+  let files = items.files.length
+  let folders = items.folders.length
+  if (importIsMove.value && items.entries) {
+    files = items.entries.filter(entry => entry.kind === 'file').length
+    folders = items.entries.length - files
+  }
+  const parts: string[] = []
+  if (files) parts.push(`${files} 个文件`)
+  if (folders) parts.push(`${folders} 个目录`)
+  return parts.join(' · ')
+})
+
+/** 复制进度百分比：有内容的按字节算，全是空文件时按个数算 */
+const importPercent = computed(() => {
+  const { total, done, bytesTotal, bytesDone } = importProgress
+  const ratio = bytesTotal > 0 ? bytesDone / bytesTotal : total > 0 ? done / total : 0
+  return Math.min(100, Math.max(0, Math.round(ratio * 100)))
 })
 
 // 移动/复制对话框标题与计数（区分文件夹来源与文件来源）
@@ -861,7 +1088,8 @@ const importTreeData = computed<FolderNode[]>(() => {
   return [{
     name: getFolderDisplayName(appStore.currentWorkspace),
     path: appStore.currentWorkspace,
-    file_count: 0,
+    file_count: importRootFileCount.value.total,
+    direct_file_count: importRootFileCount.value.direct,
     children: importFolderTree.value,
     is_expanded: true,
   }]
@@ -904,7 +1132,8 @@ const fileOpTreeData = computed<FolderNode[]>(() => {
   return [{
     name: getFolderDisplayName(ws),
     path: ws,
-    file_count: 0,
+    file_count: fileOpRootFileCount.value,
+    direct_file_count: fileOpRootDirectFileCount.value,
     children: fileOpFolderTree.value,
     is_expanded: true,
   }]
@@ -929,32 +1158,129 @@ const fileOpDefaultExpandedKeys = computed(() => {
 
 // ResizeObserver 实例
 let resizeObserver: ResizeObserver | null = null
-let unlistenNativeDragDrop: (() => void) | null = null
-let lastHandledExternalDropResetTimer: ReturnType<typeof setTimeout> | null = null
 
 // Grid 布局配置
 const GAP = 16 // 间距
-const GAP_Y = 16 // 行间距（仅 grid-view 有效，list-view 行内无垂直间距）
-const INFO_HEIGHT = 80 // 文件名等信息区域高度（包含标签区域）
 const GRID_PADDING_X = 10 // grid-view 左右内边距（与 .grid-view CSS 保持一致），列数计算需扣除
 // 行内垂直 padding：给 hover 时 translateY(-4px) scale(1.04) 留呼吸空间，
 // 避免溢出 row 高度后被 vue-virtual-scroller 内置的 overflow:hidden 裁掉。
 const ROW_PADDING_Y = 12
 
-// 计算每行显示的列数（根据固定卡片尺寸和容器宽度自动决定列数）
+/** 媒体库模式下网格里的卡片样式（决定封面比例）；其他模式为空，用通用的文件卡片 */
+const libraryCardStyle = computed<CardStyle | null>(() =>
+  fileStore.browseMode === 'library' ? (fileStore.currentLibrary?.card_style ?? 'poster') : null
+)
+
+// ── 让某个文件的卡片闪一下（UI-07 的「定位」、媒体库的「随便挑一部」）──
+// 六个模板分支里的卡片（文件卡片、列表行、媒体卡片）都从这里注入，各自按 id 加上闪动的类名
+
+const pulseId = ref<number | null>(null)
+provide(FILE_PULSE_KEY, pulseId)
+let pulseTimer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * 让某个文件的卡片（或列表行）闪一下，约 1 秒后撤掉。
+ *
+ * 同一个文件在 1 秒内再闪也要重播：先撤掉类名、让浏览器算一次样式，再加回去，
+ * 否则类名前后没变，动画不会重新开始。
+ *
+ * @param fileId 文件 id
+ */
+async function pulseFile(fileId: number) {
+  if (pulseTimer !== null) { clearTimeout(pulseTimer); pulseTimer = null }
+  if (pulseId.value !== null) {
+    pulseId.value = null
+    await nextTick()
+    // 读一次布局量，强制结算样式：动画名先落回 none，下面加回类名才会重播
+    void scrollerRef.value?.offsetWidth
+  }
+  // 等的这一下里可能又来了一次：以最后一次为准
+  if (pulseTimer !== null) clearTimeout(pulseTimer)
+  pulseId.value = fileId
+  pulseTimer = setTimeout(() => {
+    pulseId.value = null
+    pulseTimer = null
+  }, 1000)
+}
+
+// ── 媒体库：随便挑一部 ──
+
+/** 当前媒体库的量词与称呼，见 libraryWording */
+const libraryText = computed(() => libraryWording(libraryCardStyle.value, fileStore.currentLibrary?.media_types))
+
+/** 「随便挑一部」能不能点：取值墙上不列文件，看整库有没有东西；其余位置看当前结果 */
+const canPickRandom = computed(() => {
+  const library = fileStore.currentLibrary
+  if (!library) return false
+  if (isLibraryWall(fileStore.activeTab.library)) return (libraryStore.overviewOf(library.id)?.total ?? 0) > 0
+  return fileStore.totalCount > 0
+})
+const pickingRandom = ref(false)
+
+/**
+ * 随便挑一部：在当前结果里随机挑一个，滚到它面前并让卡片闪一下。
+ *
+ * 挑中的那一项还没加载到时，列表里看不到它，只在详情栏里显示。
+ */
+async function pickRandomFile() {
+  const library = fileStore.currentLibrary
+  if (!library || pickingRandom.value) return
+  const poster = library.card_style === 'poster'
+  pickingRandom.value = true
+  try {
+    const picked = await fileStore.pickRandomLibraryFile()
+    if (!picked) {
+      ElMessage.info(`这里没有可以挑的${libraryWording(library.card_style, library.media_types).noun}`)
+      return
+    }
+    multiSelectMode.value = false
+    const title = picked.file.title || fileStem(picked.file.name)
+    const name = poster ? `《${title}》` : `“${title}”`
+    if (picked.index >= 0) {
+      // 从取值墙回到「全部」时文件区刚挂上，等它渲染出来再滚
+      await nextTick()
+      scrollerAreaRef.value?.scrollToFile(picked.index)
+      void pulseFile(picked.file.id)
+      const surface = poster ? '海报' : library.card_style === 'frame' ? '画面' : '封面'
+      ElMessage.success(`挑中了${name}。双击${surface}播放。`)
+    } else {
+      // 排在还没加载到的位置：只有详情栏里看得到它，收起来了就展开
+      if (!appStore.detailPanelVisible) appStore.toggleDetailPanel()
+      ElMessage.success(`挑中了${name}。它排在列表后面还没加载到的位置，可以在右侧详情里直接打开。`)
+    }
+  } catch (error) {
+    console.error('Failed to pick a random file:', error)
+    ElMessage.error('没挑成，请稍后再试')
+  } finally {
+    pickingRandom.value = false
+  }
+}
+
+// 卡片宽度：文件卡片固定为 gridItemSize；媒体卡片按卡片样式的 widthFactor 加宽（见 mediaCardWidth）
+const gridItemWidth = computed(() =>
+  libraryCardStyle.value ? mediaCardWidth(libraryCardStyle.value, fileStore.gridItemSize) : fileStore.gridItemSize
+)
+
+// 计算每行显示的列数（根据卡片宽度和容器宽度自动决定列数）
 const gridColumns = computed(() => {
   if (containerWidth.value === 0) return 4
-  const usable = Math.max(containerWidth.value - GRID_PADDING_X * 2, fileStore.gridItemSize)
-  const columns = Math.floor((usable + GAP) / (fileStore.gridItemSize + GAP))
+  const itemWidth = gridItemWidth.value
+  const usable = Math.max(containerWidth.value - GRID_PADDING_X * 2, itemWidth)
+  const columns = Math.floor((usable + GAP) / (itemWidth + GAP))
   return Math.max(columns, 1) // 最少显示 1 列
 })
 
-// 卡片宽度固定为 gridItemSize
-const gridItemWidth = computed(() => fileStore.gridItemSize)
-
 // 计算每个 grid item 的高度（含 row 上下 padding，给 hover 上浮预留缓冲）
 const gridItemHeight = computed(() => {
-  return fileStore.gridItemSize + INFO_HEIGHT + ROW_PADDING_Y * 2 - GAP_Y - (appStore.compactDensity ? 20 : 0)
+  const style = libraryCardStyle.value
+  if (style) {
+    // 媒体卡片：封面按卡片样式的比例（见 CARD_STYLE_SPECS）加文字区；未整理清单多一行「还缺……」。
+    // 卡片有 1px 的透明边框（选中时显色），上下共 2px
+    const withNote = fileStore.activeTab.library.unsorted
+    return mediaCardHeight(style, gridItemWidth.value, withNote) + 2 + ROW_PADDING_Y * 2
+  }
+  // 文件卡片：方形封面加一行文件名、一行大小与标签；高度由 cardLayout.ts 统一算（已含上下 1px 边框）
+  return fileCardHeight(fileStore.gridItemSize) + ROW_PADDING_Y * 2
 })
 
 // 将文件列表按行分组
@@ -1004,21 +1330,154 @@ const gridCellStyle = computed(() => ({
   width: `${gridItemWidth.value}px`
 }))
 
-// 容器宽度单次变化达到该值即视为「突变」（详情栏停靠/收起至少 285px，窗口最大化/还原同理）
+// 容器宽度单次变化达到该值即视为「突变」：只用于窗口最大化/还原这类没有预先通知的变化。
+// 详情栏停靠/收起会先通知（见下方 FLIP），不走这里的淡入
 const WIDTH_JUMP_THRESHOLD = 120
 
-// 监听容器宽度变化
+/** 网格形态（虚拟网格或资源管理器的卡片网格）：换列时卡片整体移位，才需要过渡；列表视图只是行宽拉伸 */
+function isGridLayout(): boolean {
+  return fileStore.viewMode === 'grid' || fileStore.browseMode === 'explorer'
+}
+
+/** 文件区当前的滚动位置：资源管理器是普通滚动容器，其余是虚拟列表 */
+function currentScrollTop(): number {
+  if (fileStore.browseMode === 'explorer') return scrollerRef.value?.scrollTop ?? 0
+  return scrollerAreaRef.value?.getScrollTop() ?? 0
+}
+
+// ── 详情栏开合的 FLIP（UI-09 停靠形态开合让 UI-08 文件浏览区换列） ──
+// MainLayout 在详情栏开合的当下（DOM 更新之前）通知，这里记下卡片当时的位置与网格参数；
+// 随后 ResizeObserver 报来新宽度，新布局渲染后从旧位置平滑移到新位置，代替整块淡入。
+interface FlipBase {
+  snapshot: FlipSnapshot
+  columns: number
+  scrollTop: number
+  beforeHeight: number
+  signature: string
+}
+let flipBase: FlipBase | null = null
+// 这个时间点之前发生的尺寸变化都并入正在进行的 FLIP（工具栏换成两行、库页头折行带来的二次位移）
+let flipActiveUntil = 0
+// 上次量到的容器高度：只有尺寸真的变了才重新瞄准
+let lastContainerHeight = 0
+let stopLayoutShift: (() => void) | null = null
+
+/** 收到「布局即将突变」的通知：在 DOM 更新之前拍下卡片位置与当时的网格参数 */
+function captureBeforeLayoutShift(duration: number) {
+  const root = scrollerRef.value
+  // 内容也要整体替换（切换标签页等）：屏幕上的是旧内容，不做 FLIP
+  const replacing = contentSignature.value !== renderedSignature
+  const snapshot = root && isGridLayout() && !replacing ? captureFlipRects(root, duration) : null
+  flipBase = snapshot && {
+    snapshot,
+    columns: gridColumns.value,
+    scrollTop: currentScrollTop(),
+    beforeHeight: scrollerAreaRef.value?.getBeforeHeight() ?? 0,
+    signature: contentSignature.value,
+  }
+}
+
+/**
+ * 换列后调整滚动位置，让锚点卡片留在原来的视口位置：活动文件
+ * 在快照里就用它，否则用视口最上方一行最左边的那张。
+ *
+ * @param base 开合前拍下的快照与网格参数
+ */
+async function restoreFlipAnchor(base: FlipBase) {
+  const root = scrollerRef.value
+  if (!root) return
+  // 活动项：被点的文件，或资源管理器里被选中的目录
+  const active = fileStore.activeId
+  const folder = fileStore.activeFolder
+  const key = pickFlipAnchor(base.snapshot.rects, active != null ? `f:${active}` : folder ? `d:${folder.path}` : null)
+  const old = key ? base.snapshot.rects.get(key) : undefined
+  if (!key || !old) return
+  if (fileStore.browseMode === 'explorer') {
+    // 资源管理器不虚拟化：锚点元素一直在，直接量出它的新位置补差
+    const el = [...root.querySelectorAll<HTMLElement>('[data-flip-key]')].find(item => item.dataset.flipKey === key)
+    if (el) root.scrollTop += el.getBoundingClientRect().top - old.top
+    return
+  }
+  // 虚拟列表：锚点可能已经不在渲染范围里，按行号换算
+  const area = scrollerAreaRef.value
+  if (!area || !key.startsWith('f:')) return
+  const id = Number(key.slice(2))
+  const index = fileStore.files.findIndex(file => file.id === id)
+  if (index < 0) return
+  area.setScrollTop(anchoredScrollTop({
+    index,
+    oldColumns: base.columns,
+    newColumns: gridColumns.value,
+    rowHeight: gridItemHeight.value,
+    scrollTop: base.scrollTop,
+    beforeDelta: area.getBeforeHeight() - base.beforeHeight,
+  }), { sync: true })
+  // 等虚拟列表按新位置补齐行
+  await nextTick()
+}
+
+/**
+ * 详情栏开合引起的换列：新布局渲染后按快照做 FLIP。
+ *
+ * 时序：ResizeObserver 回调（布局之后、绘制之前）→ Vue 更新 → await nextTick → playFlip，
+ * 全在同一帧的微任务里完成，新布局第一次绘制时卡片就仍在旧位置。不能改成 rAF 或节流。
+ *
+ * @param base 开合前拍下的快照与网格参数
+ */
+async function runLayoutFlip(base: FlipBase) {
+  flipActiveUntil = performance.now() + base.snapshot.duration
+  const focused = typeof document !== 'undefined' ? document.activeElement as HTMLElement | null : null
+  const focusedId = focused?.dataset?.fileId
+  // 新列数渲染出来
+  await nextTick()
+  // 内容同时被整体替换（如切标签页）：交给内容淡入
+  if (contentSignature.value !== base.signature) { flipActiveUntil = 0; return }
+  await restoreFlipAnchor(base)
+  const root = scrollerRef.value
+  if (!root) return
+  playFlip(root, base.snapshot)
+  // 换行时卡片可能被虚拟列表重新挂载，键盘焦点会丢：放回同一文件上
+  if (focusedId && !root.contains(document.activeElement)) {
+    root.querySelector<HTMLElement>(`[role="option"][data-file-id="${focusedId}"]`)?.focus({ preventScroll: true })
+  }
+}
+
+/** FLIP 进行中又变了一次尺寸（工具栏换成两行等）：从用户上一帧看到的位置接着平滑过去 */
+async function retargetLayoutFlip() {
+  await nextTick()
+  const root = scrollerRef.value
+  if (root) retargetFlip(root, Math.max(120, flipActiveUntil - performance.now()))
+}
+
+// 监听容器宽度变化。
+// 注意：由 ResizeObserver 同步调用，不能改成 rAF 或节流（FLIP 依赖在绘制前完成，见 runLayoutFlip）
 function updateContainerWidth() {
   const el = scrollerRef.value
   if (!el) return
   const previous = containerWidth.value
   const next = el.clientWidth
+  const height = el.clientHeight
+  const sizeChanged = next !== previous || height !== lastContainerHeight
+  lastContainerHeight = height
+  // 详情栏开合：用开合前拍下的位置做 FLIP，代替淡入
+  const base = flipBase
+  if (base && next !== previous) {
+    flipBase = null
+    if (isSnapshotFresh(base.snapshot) && previous > 0) {
+      containerWidth.value = next
+      void runLayoutFlip(base)
+      return
+    }
+  }
   containerWidth.value = next
-  // 网格按列数定宽并整行居中，宽度突变会让它换列并整体平移一次。
+  if (performance.now() < flipActiveUntil) {
+    if (sizeChanged) void retargetLayoutFlip()
+    return
+  }
+  // 没有预先通知的突变（窗口最大化/还原）：网格按列数定宽并整行居中，宽度突变会让它换列并整体平移一次。
   // 用一次淡入盖住这一帧的跳变；拖动窗口或调节条时的逐帧小幅变化不触发，避免持续闪烁。
   // 列表视图只是行宽拉伸，没有跳变，不需要处理。
-  const isGrid = fileStore.viewMode === 'grid' || fileStore.browseMode === 'explorer'
-  if (isGrid && previous > 0 && Math.abs(next - previous) >= WIDTH_JUMP_THRESHOLD) {
+  if (isGridLayout() && previous > 0 && Math.abs(next - previous) >= WIDTH_JUMP_THRESHOLD) {
     fadeInElement(el)
   }
 }
@@ -1030,10 +1489,6 @@ function updateContainerWidth() {
 function handleLoadMore() {
   if (restoringScroll) return
   fileStore.tryLoadMore()
-}
-
-function normalizeDroppedPaths(paths: string[]): string[] {
-  return Array.from(new Set(paths.map(path => path.trim()).filter(Boolean)))
 }
 
 function getFolderDisplayName(path: string): string {
@@ -1061,48 +1516,21 @@ function getRelativeImportPath(path: string, rootOverride?: string): string {
   return normalizedPath.slice(normalizedRoot.length).replace(/^\/+/, '') || '工作区根目录'
 }
 
-function markExternalDropHandled(paths: string[]) {
-  const signature = `${currentImportDirectory.value || ''}::${[...paths].sort().join('|')}`
-  lastHandledExternalDropSignature.value = signature
-
-  if (lastHandledExternalDropResetTimer) {
-    clearTimeout(lastHandledExternalDropResetTimer)
-  }
-
-  lastHandledExternalDropResetTimer = setTimeout(() => {
-    if (lastHandledExternalDropSignature.value === signature) {
-      lastHandledExternalDropSignature.value = ''
-    }
-  }, 600)
-}
-
-function isDuplicateExternalDrop(paths: string[]): boolean {
-  const signature = `${currentImportDirectory.value || ''}::${[...paths].sort().join('|')}`
-  return signature.length > 2 && signature === lastHandledExternalDropSignature.value
-}
-
-async function importExternalFiles(paths: string[], targetDir: string) {
-  const normalizedPaths = normalizeDroppedPaths(paths)
-
-  if (!normalizedPaths.length) {
-    return
-  }
-
-  try {
-    const result = await fileApi.importToDirectory(normalizedPaths, targetDir)
-
-    await refreshFileList()
-
-    ElMessage.success(`已移动 ${result.files.length} 个文件到 ${result.target_dir}`)
-  } catch (error) {
-    console.error('Failed to import dropped files:', error)
-    ElMessage.error('拖拽导入文件失败')
-  }
+/**
+ * 工作区根目录的文件总数：/api/folders/tree 的子目录 file_count 已含其下各级子目录，
+ * root_file_count 只是根目录的直接文件，两者相加才是整个工作区。
+ *
+ * @param tree 目录树接口的响应
+ * @returns 工作区内（含各级子目录）的文件数
+ */
+function workspaceFileCount(tree: Pick<FolderTree, 'folders' | 'root_file_count'>): number {
+  return (tree.root_file_count || 0) + tree.folders.reduce((sum, folder) => sum + (folder.file_count || 0), 0)
 }
 
 async function loadImportFolderTree() {
   if (!appStore.currentWorkspace) {
     importFolderTree.value = []
+    importRootFileCount.value = { total: 0, direct: 0 }
     return
   }
 
@@ -1110,10 +1538,12 @@ async function loadImportFolderTree() {
   try {
     const result = await folderApi.getTree(appStore.currentWorkspace)
     importFolderTree.value = result.folders
+    importRootFileCount.value = { total: workspaceFileCount(result), direct: result.root_file_count || 0 }
   } catch (error) {
     console.error('Failed to load import folder tree:', error)
     ElMessage.error('加载目标目录失败')
     importFolderTree.value = []
+    importRootFileCount.value = { total: 0, direct: 0 }
   } finally {
     importTreeLoading.value = false
     await nextTick()
@@ -1123,24 +1553,82 @@ async function loadImportFolderTree() {
   }
 }
 
-async function promptImportTarget(paths: string[]) {
-  const normalizedPaths = normalizeDroppedPaths(paths)
-
-  if (!normalizedPaths.length) {
+/**
+ * 拖入与粘贴的共同入口：全部文件模式打开 DLG-08 选目录，其他浏览模式直接复制（剪切时移动）进当前目录。
+ *
+ * @param items 拖入或粘贴的文件与目录
+ * @param source 来源：拖入、粘贴复制的、粘贴剪切的
+ */
+async function startImport(items: DroppedItems, source: ImportSource) {
+  const warning = importTargetWarning(source)
+  if (warning) {
+    ElMessage.warning(warning)
     return
   }
-
-  if (isDuplicateExternalDrop(normalizedPaths)) {
+  if (importPromptsTarget.value) {
+    await promptImportTarget(items, source)
     return
   }
+  // 全局视图下 currentWorkspace 为空：用当前目录所在的工作区
+  const workspace = importWorkspace.value
+  if (!workspace) return
+  await executeImport(items, source, workspace, currentImportDirectory.value || workspace)
+}
 
+/**
+ * 执行一次导入并报告结果：剪切的按顶层项目移动，其余复制。
+ *
+ * @param items 拖入或粘贴的内容
+ * @param source 来源
+ * @param workspace 目标所在的工作区根目录
+ * @param targetDir 目标目录
+ * @param afterRun 执行完、报告结果之前要做的事（DLG-08 里用来关弹窗）
+ */
+async function executeImport(
+  items: DroppedItems,
+  source: ImportSource,
+  workspace: string,
+  targetDir: string,
+  afterRun?: () => void,
+) {
+  // 防御：同一时间只跑一次导入（入口已经拦过，这里兜底，免得两次任务抢同一份进度）
+  if (importRunning.value) return
+  if (source === 'cut') {
+    const outcome = await runClipboardMove(items.entries ?? [], workspace, targetDir)
+    afterRun?.()
+    // 与资源管理器一致：剪切的项目都粘贴完后清空剪贴板，免得再粘贴一次；有没移走的（失败、读不了）时保留。
+    // 带上读剪贴板时的序列号：期间剪贴板换过内容（用户又复制了别的）时 Rust 端不清空
+    const sequence = items.clipboardSequence
+    const allMoved = !outcome.failures.length && !outcome.stopped && !outcome.cancelled && !items.topUnreadable
+    if (allMoved && typeof sequence === 'number') {
+      void invoke('clear_clipboard', { sequence }).catch(error => console.warn('Failed to clear clipboard:', error))
+    }
+    await refreshFileList()
+    reportMoveOutcome(outcome, items)
+    return
+  }
+  const outcome = await runExternalImport(items, workspace, targetDir)
+  afterRun?.()
+  await refreshFileList()
+  reportImportOutcome(outcome, items)
+}
+
+/**
+ * 打开目录选择弹窗（默认选中当前浏览的目录）。
+ *
+ * @param items 拖入或粘贴的文件与目录
+ * @param source 来源，决定弹窗文案
+ */
+async function promptImportTarget(items: DroppedItems, source: ImportSource) {
+  // 防御：正在复制或弹窗已经开着时不换掉等待中的内容
+  if (importRunning.value || showImportDialog.value) return
   if (!appStore.currentWorkspace) {
-    ElMessage.warning('请先选择工作区，再拖入文件')
+    ElMessage.warning(source === 'drop' ? '先进入一个工作区再拖入文件' : '先进入一个工作区再粘贴')
     return
   }
 
-  markExternalDropHandled(normalizedPaths)
-  pendingImportPaths.value = normalizedPaths
+  pendingImport.value = items
+  pendingImportSource.value = source
   selectedImportTarget.value = currentImportDirectory.value || appStore.currentWorkspace
   showCreateFolderInline.value = false
   newFolderName.value = ''
@@ -1161,8 +1649,7 @@ function toggleCreateFolderInline() {
 
 function closeImportDialog() {
   showImportDialog.value = false
-  pendingImportPaths.value = []
-  importSubmitting.value = false
+  pendingImport.value = null
   creatingFolder.value = false
   showCreateFolderInline.value = false
   newFolderName.value = ''
@@ -1212,17 +1699,209 @@ async function createFolderUnderSelectedTarget() {
 }
 
 async function confirmImportToSelectedDirectory() {
-  if (!selectedImportTarget.value || !pendingImportPaths.value.length) {
+  const items = pendingImport.value
+  const workspace = appStore.currentWorkspace
+  if (!selectedImportTarget.value || !items || !workspace || importRunning.value) {
     return
   }
 
-  importSubmitting.value = true
-  try {
-    await importExternalFiles(pendingImportPaths.value, selectedImportTarget.value)
-    closeImportDialog()
-  } finally {
-    importSubmitting.value = false
+  await executeImport(items, pendingImportSource.value, workspace, selectedImportTarget.value, closeImportDialog)
+}
+
+/**
+ * 报告拖入复制的结果：全部成功给一条提示，有失败的列出前几个文件与原因。
+ *
+ * @param outcome 复制结果
+ * @param items 这次拖入的内容
+ */
+function reportImportOutcome(outcome: ImportOutcome, items: DroppedItems) {
+  const copied = outcome.copied
+    ? `已复制 ${outcome.copied} 个文件`
+    : !items.files.length && !outcome.stopped
+      ? `已创建 ${items.folders.length} 个目录`
+      : '没有复制任何文件'
+  const skipped = items.unreadable ? `，${items.unreadable} 项读取失败已跳过` : ''
+
+  if (outcome.stopped) {
+    ElMessage.error(`复制中断：${outcome.stopped}。${copied}`)
+    return
   }
+  if (outcome.cancelled) {
+    ElMessage.warning(`已取消，${copied}`)
+    return
+  }
+  if (!outcome.failures.length) {
+    if (skipped) ElMessage.warning(copied + skipped)
+    else ElMessage.success(copied)
+    return
+  }
+
+  const shown = outcome.failures.slice(0, 5)
+  const lines = shown.map(failure => `${failure.name}：${failure.reason}`)
+  if (outcome.failures.length > shown.length) lines.push(`等 ${outcome.failures.length} 个`)
+  void ElMessageBox.alert(
+    h('div', { style: 'word-break: break-all' }, lines.map(line => h('p', line))),
+    `${copied}，${outcome.failures.length} 个失败${skipped}`,
+    { type: 'warning' },
+  ).catch(() => {})
+}
+
+/**
+ * 报告剪切粘贴的结果：已在目标目录而跳过的一并说明，有失败的列出前几项与原因。
+ *
+ * @param outcome 移动结果
+ * @param items 这次粘贴的内容（用于读取顶层跳过数）
+ */
+function reportMoveOutcome(outcome: MoveOutcome, items: DroppedItems) {
+  // 按顶层项目移动：目录内部读不了的随目录一起移走，只有顶层来源本身读不了的没有移动
+  const topUnreadable = items.topUnreadable ?? 0
+  const moved = outcome.moved
+    ? `已移动 ${outcome.moved} 项`
+    : outcome.skipped ? '' : '没有移动任何项目'
+  const notes = [moved]
+  if (outcome.skipped) notes.push(outcome.moved ? `${outcome.skipped} 项已在目标目录，未移动` : '已在目标目录，未移动')
+  if (topUnreadable) notes.push(`${topUnreadable} 项读取失败，未移动`)
+  const summary = notes.filter(Boolean).join('，')
+
+  if (outcome.stopped) {
+    ElMessage.error(`移动中断：${outcome.stopped}。${summary}`)
+    return
+  }
+  if (outcome.cancelled) {
+    ElMessage.warning(`已取消，${summary}`)
+    return
+  }
+  if (!outcome.failures.length) {
+    if (topUnreadable) ElMessage.warning(summary)
+    else if (outcome.moved) ElMessage.success(summary)
+    else ElMessage.info(summary)
+    return
+  }
+
+  const shown = outcome.failures.slice(0, 5)
+  const lines = shown.map(failure => `${failure.name}：${failure.reason}`)
+  if (outcome.failures.length > shown.length) lines.push(`等 ${outcome.failures.length} 项`)
+  void ElMessageBox.alert(
+    h('div', { style: 'word-break: break-all' }, lines.map(line => h('p', line))),
+    `${summary}，${outcome.failures.length} 项失败`,
+    { type: 'warning' },
+  ).catch(() => {})
+}
+
+/**
+ * 页面上有没有开着的弹窗或遮罩（本视图之外的也算，例如设置、消息框）。
+ * 关着的 el-overlay 是 display:none，没有布局框。
+ */
+function hasVisibleOverlay(): boolean {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false
+  return Array.from(document.querySelectorAll('.el-overlay, .el-dialog'))
+    .some(element => element.getClientRects().length > 0)
+}
+
+/**
+ * Ctrl+V 粘贴在哪里生效：焦点在文件浏览区里，或者没有聚焦任何控件（焦点在 body 上）；
+ * 输入框、编辑器、弹窗与浮层始终优先。
+ *
+ * @param target 按键或粘贴事件的目标
+ * @returns 是否交给粘贴处理
+ */
+function isPasteTarget(target: HTMLElement | null): boolean {
+  if (!target || typeof target.closest !== 'function') return false
+  if (target.closest(SHORTCUT_EXCLUDED_TARGETS)) return false
+  return target === document.body || !!target.closest('.browser-view')
+}
+
+/**
+ * 此刻能不能粘贴：工作区视角、没有开着任何弹窗、没有在复制或读剪贴板。
+ * 媒体库视角下 Ctrl+V 另有用途（照片墙、封面弹窗），这里不处理也不提示。
+ */
+function pasteAllowed(): boolean {
+  return !inLibraryView.value && !externalDropBlocked.value && !hasVisibleOverlay()
+}
+
+/** read_clipboard_files 的返回：文件路径、是否剪切、读取时的剪贴板序列号 */
+interface ClipboardFiles {
+  paths: string[]
+  cut: boolean
+  sequence: number
+}
+
+/**
+ * Tauri 里按 Ctrl+V：读出剪贴板里的文件路径（资源管理器里复制或剪切的），展开后按拖入的规则放进工作区。
+ * 剪贴板里没有文件时什么也不做。
+ */
+async function pasteClipboardFiles() {
+  if (!pasteAllowed()) return
+  pasteReading.value = true
+  let hint: { close: () => void } | null = null
+  let hintTimer: ReturnType<typeof setTimeout> | null = null
+  let items: DroppedItems
+  let source: ImportSource
+  try {
+    // sequence：读剪贴板时的剪贴板序列号，剪切粘贴完成后带着它清空剪贴板
+    let clip: ClipboardFiles
+    try {
+      clip = await invoke<ClipboardFiles>('read_clipboard_files')
+    } catch (error) {
+      console.warn('Failed to read clipboard files:', error)
+      return
+    }
+    if (!clip?.paths?.length) return
+    const warning = importTargetWarning(clip.cut ? 'cut' : 'paste')
+    if (warning) {
+      ElMessage.warning(warning)
+      return
+    }
+
+    // 目录很大时展开要一会儿，超过片刻才提示
+    hintTimer = setTimeout(() => {
+      hint = ElMessage.info({ message: '正在读取粘贴的内容…', duration: 0 })
+    }, 400)
+    let plan: Awaited<ReturnType<typeof fileApi.planImport>>
+    try {
+      plan = await fileApi.planImport(clip.paths, appStore.workspaces)
+    } catch (error) {
+      ElMessage.error(writeErrorMessage(error, '读取粘贴的内容失败'))
+      return
+    }
+    if (plan.missing.length) {
+      const names = plan.missing.slice(0, 3).map(getFolderDisplayName).join('、')
+      ElMessage.warning(`不存在：${names}${plan.missing.length > 3 ? ` 等 ${plan.missing.length} 项` : ''}`)
+    }
+    if (!plan.items.length) {
+      // 粘贴的项目本身都读不了（没有权限、是链接等）：说明一下，不是什么也没发生
+      if (plan.top_unreadable) ElMessage.warning(`${plan.top_unreadable} 项读取失败`)
+      return
+    }
+    items = { ...planToDroppedItems(plan), clipboardSequence: clip.sequence }
+    source = clip.cut ? 'cut' : 'paste'
+    if (source === 'paste' && !items.files.length && !items.folders.length) {
+      ElMessage.warning('没有可复制的文件')
+      return
+    }
+  } finally {
+    if (hintTimer) clearTimeout(hintTimer)
+    ;(hint as { close: () => void } | null)?.close()
+    pasteReading.value = false
+  }
+  // 读剪贴板期间用户可能切走了视图、打开了弹窗，或者开始了另一次导入：放弃这次粘贴
+  if (externalDropBlocked.value) return
+  await startImport(items, source)
+}
+
+/**
+ * 浏览器开发模式的兜底：paste 事件里带文件时当作拖入的文件复制（只有文件，没有目录）。
+ * Tauri 里由 Ctrl+V 读剪贴板处理，不挂这个监听，免得重复导入。
+ *
+ * @param event 窗口上的 paste 事件
+ */
+function handleWindowPaste(event: ClipboardEvent) {
+  if (event.defaultPrevented) return
+  if (!isPasteTarget(event.target as HTMLElement | null) || !pasteAllowed()) return
+  const items = pastedFileItems(event.clipboardData)
+  if (!items) return
+  event.preventDefault()
+  void startImport(items, 'paste')
 }
 
 // 拖拽结束后补上期间被跳过的过期重载（见 store 的 ensureTabLoaded 注释）。
@@ -1233,9 +1912,11 @@ function handleGlobalDragEnd() {
 
 onMounted(() => {
   updateContainerWidth()
+  stopLayoutShift = onBeforeLayoutShift(captureBeforeLayoutShift)
   window.addEventListener('resize', updateContainerWidth)
   window.addEventListener('close-context-menus', closeFileContextMenu)
   window.addEventListener('keydown', handleGlobalKeyDown)
+  if (!isTauriEnv()) window.addEventListener('paste', handleWindowPaste)
   window.addEventListener('dragend', handleGlobalDragEnd)
   window.addEventListener('drop', handleGlobalDragEnd)
 
@@ -1254,6 +1935,7 @@ onMounted(() => {
   unregisterScrollHooks = fileStore.registerScrollHooks({
     capture: captureScroll,
     restore: restoreScroll,
+    locate: locateSelection,
   })
 
   // 使用 ResizeObserver 监听容器大小变化
@@ -1285,9 +1967,14 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  stopLayoutShift?.()
+  stopLayoutShift = null
+  flipBase = null
+  cancelFolderClick()
   window.removeEventListener('resize', updateContainerWidth)
   window.removeEventListener('close-context-menus', closeFileContextMenu)
   window.removeEventListener('keydown', handleGlobalKeyDown)
+  window.removeEventListener('paste', handleWindowPaste)
   window.removeEventListener('dragend', handleGlobalDragEnd)
   window.removeEventListener('drop', handleGlobalDragEnd)
 
@@ -1311,16 +1998,13 @@ onUnmounted(() => {
     clearTimeout(restoreTimer)
     restoreTimer = null
   }
-
-  if (unlistenNativeDragDrop) {
-    unlistenNativeDragDrop()
-    unlistenNativeDragDrop = null
+  if (pulseTimer !== null) {
+    clearTimeout(pulseTimer)
+    pulseTimer = null
   }
 
-  if (lastHandledExternalDropResetTimer) {
-    clearTimeout(lastHandledExternalDropResetTimer)
-    lastHandledExternalDropResetTimer = null
-  }
+  // 正在进行的拖入复制随视图卸载取消，传到一半的文件由后端丢弃
+  cancelExternalImport()
 
   // 清理右键菜单锚点 DOM，避免组件多次挂载残留
   if (fileContextMenuAnchor.parentNode) {
@@ -1335,11 +2019,13 @@ onUnmounted(() => {
 //
 // 切换标签页时不能回写：此时 appStore 正被同步为目标标签页的工作区，
 // 反向写回属于同值覆盖，但若时序上早于 switchTab 赋值就会污染标签页归属。
+//
+// 固定的工作区标签页不跟着改写：followAppWorkspace 会切到或新建对应的标签页。
 watch(
   () => [appStore.currentWorkspace, appStore.isGlobalView] as const,
   ([ws, global]) => {
     if (fileStore.isSwitchingTab) return
-    fileStore.setTabWorkspace(ws || appStore.activeWorkspace || '', global)
+    fileStore.followAppWorkspace(ws || appStore.activeWorkspace || '', global)
   }
 )
 
@@ -1347,6 +2033,8 @@ watch(() => appStore.currentWorkspace, (newPath) => {
   // 切换标签页会把 appStore 同步到目标标签页的工作区，数据由 switchTab
   // 按该标签页自身位置恢复；这里若继续执行会覆盖成记忆层级或根目录
   if (fileStore.isSwitchingTab) return
+  // 媒体库与工作区无关：停在媒体库里时工作区变了（例如新添加了一个），不用重载
+  if (fileStore.browseMode === 'library') return
   if (newPath) {
     if (fileStore.browseMode === 'folder') {
       // 文件夹浏览模式：由 HoneycombTree 加载完目录树后 emit 记忆层级，
@@ -1364,27 +2052,36 @@ watch(() => appStore.currentWorkspace, (newPath) => {
 
 // 监听浏览模式变化
 watch(() => fileStore.browseMode, async (newMode) => {
-  if (!appStore.currentWorkspace) return
   // 切换标签页也会让 browseMode 代理值变化，但此时数据由 switchTab 按目标
   // 标签页自身位置恢复；这里若继续执行会用「上次记忆的层级」覆盖掉它
   if (fileStore.isSwitchingTab) return
+  // 媒体库与工作区无关，全局视图里也能进
+  const workspace = appStore.currentWorkspace
+  if (!workspace && newMode !== 'library') return
+  // 工作区视角的标签过滤：属于媒体库的标签（维度与取值）在标签面板里看不到，不算进过滤
+  const filterTagIds = tagStore.withoutLibraryTags(Array.from(tagStore.effectiveTagIds))
 
   if (newMode === 'folder' || newMode === 'tree' || newMode === 'explorer') {
     // 切换到文件夹浏览/树窗/资源管理器模式：恢复本标签页上次浏览的层级
-    const target = resolveTabFolder(appStore.currentWorkspace)
-    if (tagStore.hasSelection) {
+    const target = resolveTabFolder(workspace!)
+    if (filterTagIds.length) {
       // 标签过滤态：保留过滤，将范围同步为该层级（仅显示当前层级下该标签的文件）
-      await fileStore.filterByTags(Array.from(tagStore.effectiveTagIds), target)
+      await fileStore.filterByTags(filterTagIds, target)
     } else {
       await fileStore.loadFolderContents(target)
     }
+  } else if (newMode === 'library') {
+    // 媒体库有自己的一套条件（维度、取值、附加条件），标签面板的多选过滤不带进来。
+    // 按标签页记着的位置加载：库清单与标签树没到位时先取，位置不存在了就收回到第一个库
+    tagStore.clearSelection()
+    await fileStore.setLibraryView({})
   } else {
     // 切换到全部文件模式
-    if (tagStore.hasSelection) {
+    if (filterTagIds.length) {
       // 标签过滤态：范围回到工作区根（显示该标签在整个工作区的文件）
-      await fileStore.filterByTags(Array.from(tagStore.effectiveTagIds), '')
+      await fileStore.filterByTags(filterTagIds, '')
     } else {
-      await fileStore.search({ root: appStore.currentWorkspace })
+      await fileStore.search({ root: workspace! })
     }
   }
 
@@ -1409,6 +2106,21 @@ watch(() => fileStore.browseMode, async (newMode) => {
   }
 })
 
+// 滚动容器换了一个新挂上的元素时重新观察它，列数才会按它的宽度算：媒体库的文件区
+// 随位置出现与消失（取值墙上没有文件区），从墙进到取值页、在两个停在不同位置的
+// 标签页之间切换、离开媒体库回到工作区视角时都会换，浏览模式的 watcher 不一定管得到
+watch(scrollerRef, (el, previous) => {
+  if (!el || el === previous) return
+  if (resizeObserver) resizeObserver.disconnect()
+  updateContainerWidth()
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      updateContainerWidth()
+    })
+    resizeObserver.observe(el)
+  }
+}, { flush: 'post' })
+
 // 文件区内容被整体替换（切换标签页 / 目录 / 排序 / 筛选 / 视图）时做一次淡入。
 // 以「首项标识」作为替换信号：触底追加只改变列表尾部，不会触发；
 // 滚动容器本身不重建（保留虚拟列表实例与滚动位置），因此用 JS 动画而非 key 重挂载。
@@ -1419,7 +2131,13 @@ const contentSignature = computed(() => [
   fileStore.files[0]?.id ?? '',
   fileStore.childDirs[0]?.path ?? '',
 ].join('|'))
-watch(contentSignature, () => fadeInElement(scrollerRef.value), { flush: 'post' })
+// 已经渲染到 DOM 上的内容标识：详情栏开合的通知在 DOM 更新之前到达，若这时内容也要整体替换
+// （切换标签页时选择与内容一起变），快照拍的是旧内容，不做 FLIP，交给这里的淡入
+let renderedSignature = contentSignature.value
+watch(contentSignature, signature => {
+  renderedSignature = signature
+  fadeInElement(scrollerRef.value)
+}, { flush: 'post' })
 
 // 当选中数量归零时，自动退出多选模式
 watch(() => fileStore.selectedCount, (count) => {
@@ -1448,6 +2166,8 @@ async function selectWorkspace() {
 }
 
 function handleFileClick(fileId: number, event: MouseEvent) {
+  // 刚单击过目录、它还没生效：这次点的是文件，以文件为准
+  cancelFolderClick()
   const multi = event.ctrlKey || event.metaKey
   const range = event.shiftKey
 
@@ -1472,22 +2192,67 @@ function handleFileClick(fileId: number, event: MouseEvent) {
   }
 }
 
-// 复选框点击：进入多选模式，切换该文件的选中状态
+// 复选框点击：进入多选模式，切换该文件的选中状态（勾选框单独派发，不经过 handleFileClick，
+// 所以这里也要取消还没生效的目录单击，以文件为准）
 function handleCheckboxClick(fileId: number) {
+  cancelFolderClick()
   fileStore.selectFile(fileId, true)
   multiSelectMode.value = true
 }
 
 const { fileTabIndex, handleFileKey } = useFileNavigation(handleFileDblClick, undefined, () => gridColumns.value)
 
-// 快捷键只在文件区生效，弹窗和编辑器始终优先。
+/**
+ * 资源管理器文件格上的键盘操作：先取消还没生效的目录单击（方向键、空格会改选择，以文件为准），再交给通用导航。
+ *
+ * @param file 获得焦点的文件
+ * @param event 键盘事件
+ */
+function onExplorerFileKey(file: FileSummary, event: KeyboardEvent) {
+  cancelFolderClick()
+  return handleFileKey(file, event)
+}
+
+// 不处理快捷键的目标：输入框、编辑器、弹窗与浮层始终优先（详情栏内各浮层另有 @keydown.esc.stop 先拦下 Esc）
+const SHORTCUT_EXCLUDED_TARGETS = 'input,textarea,select,[contenteditable="true"],[role="dialog"],.el-dialog,.el-overlay,.el-popper'
+
+/**
+ * 快捷键在哪里生效：Delete、F2、Ctrl+A 只在文件区；Esc 另外在详情栏（UI-09，.detail-dock）里也生效，
+ * 栏内没有关闭按钮，焦点落在栏里时也要能用 Esc 清空选择。
+ *
+ * @param target 按键事件的目标
+ * @param key 按下的键
+ * @returns 是否交给 handleGlobalKeyDown 处理
+ */
+function isShortcutTarget(target: HTMLElement, key: string): boolean {
+  if (target.closest(SHORTCUT_EXCLUDED_TARGETS)) return false
+  return !!target.closest('.browser-view') || (key === 'Escape' && !!target.closest('.detail-dock'))
+}
+
+/** Ctrl/Cmd+V（不带 Shift、Alt），按住不放的重复不算 */
+function isPasteShortcut(e: KeyboardEvent): boolean {
+  return (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !e.repeat && e.key.toLowerCase() === 'v'
+}
+
+// 快捷键只在文件区生效（Esc 也在详情栏里生效，Ctrl+V 也在没有焦点时生效），弹窗和编辑器始终优先。
 function handleGlobalKeyDown(e: KeyboardEvent) {
   const active = e.target as HTMLElement
-  if (!active.closest('.browser-view') || active.closest('input,textarea,select,[contenteditable="true"],[role="dialog"],.el-dialog,.el-overlay')) return
+  // 粘贴文件：只在 Tauri 里读剪贴板；不 preventDefault，剪贴板里没有文件时不挡其他粘贴
+  if (isPasteShortcut(e)) {
+    if (isTauriEnv() && isPasteTarget(active)) void pasteClipboardFiles()
+    return
+  }
+  if (!isShortcutTarget(active, e.key)) return
   if (e.key === 'Escape') {
     e.preventDefault()
-    fileStore.clearSelection(); multiSelectMode.value = false
+    const menuOpen = fileContextMenuVisible.value || dirContextMenuVisible.value
     fileContextMenuVisible.value = false; dirContextMenuVisible.value = false
+    // 媒体库里先取消选择；没有选择时逐级往回退：附加条件 → 取值墙 → 「全部」
+    if (fileStore.browseMode === 'library' && !menuOpen && !fileStore.hasSelection && !multiSelectMode.value) {
+      fileStore.stepBackLibraryView()
+      return
+    }
+    cancelFolderClick(); fileStore.clearSelection(); multiSelectMode.value = false
     return
   }
   if (e.key === 'Delete' && !e.repeat && fileStore.hasSelection && !fileStore.activeTab.queryError) {
@@ -1498,6 +2263,8 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
   }
   if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
     e.preventDefault()
+    // 刚单击过目录、它还没生效：全选的是文件，以文件为准
+    cancelFolderClick()
     fileStore.selectAll()
     multiSelectMode.value = true
   }
@@ -1526,8 +2293,12 @@ function handleGridMouseDown(e: MouseEvent) {
   const target = e.target as HTMLElement
   if (
     target.closest('.file-card') ||
+    target.closest('.media-card') ||
     target.closest('.folder-card') ||
-    target.closest('.select-checkbox')
+    target.closest('.card-check') ||
+    // 媒体库文件区上方的页头与筛选条、下方的空结果说明：里面是按钮与文字，不是空白处
+    target.closest('.library-list-head') ||
+    target.closest('.library-list-empty')
   ) return
   // 点击/拖动滚动条时不触发框选、也不清除已有多选：滚动条落在滚动容器
   // 内容区（clientWidth/clientHeight，不含滚动条）之外，据此识别并跳过。
@@ -1540,7 +2311,9 @@ function handleGridMouseDown(e: MouseEvent) {
     const onHScrollbar = e.clientY >= sr.top + scroller.clientHeight
     if (onVScrollbar || onHScrollbar) return
   }
-  if (fileStore.viewMode !== 'grid') return
+  // 与渲染形态共用一处判定：资源管理器不论 viewMode 都按卡片网格渲染，点空白处照样取消选择（含目录）、
+  // 取消排着的目录单击并开始框选；只有虚拟列表视图不在这里处理
+  if (!isGridLayout()) return
 
   const container = scrollerRef.value
   if (!container) return
@@ -1567,7 +2340,8 @@ function handleGridMouseDown(e: MouseEvent) {
   const y0 = e.clientY - rect.top
   const additive = e.ctrlKey || e.metaKey
 
-  // 清除现有选择（除非按住 Ctrl），并退出多选模式
+  // 清除现有选择（除非按住 Ctrl），并退出多选模式；还没生效的目录单击一并取消
+  cancelFolderClick()
   if (!additive) {
     fileStore.clearSelection()
     multiSelectMode.value = false
@@ -1760,9 +2534,96 @@ async function handleFolderSelect(folderPath: string, _wsPath?: string) {
 
 // explorer 模式：双击目录卡片进入该子目录
 function handleExplorerOpenDir(dir: ChildDir) {
+  // 双击的第一下已经排了一次延迟选中：取消它，免得详情栏先换成目录详情（抽屉形态下先弹出）、进入目录后又变回去
+  cancelFolderClick()
   // 记住当前层级的滚动位置，返回上级时恢复
   saveExplorerScroll()
   explorerNavigate(dir.path)
+}
+
+// ─── explorer 目录卡片的单击选中 ──────────────────────────────
+// 单击延迟一点再选中，双击进入时取消；否则双击进入目录时详情栏会先换成目录详情、进入后又变回去（停靠形态下详情栏常开，避免的是内容来回切换；抽屉形态下避免的是先弹出又收回）
+const FOLDER_CLICK_DELAY = 250
+let folderClickTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 取消还没生效的目录单击 */
+function cancelFolderClick() {
+  if (folderClickTimer !== null) {
+    clearTimeout(folderClickTimer)
+    folderClickTimer = null
+  }
+}
+
+/**
+ * 排着的目录单击到点时是否仍然作数：期间换了标签页、离开了资源管理器，或这个目录已不在当前层级
+ * （进入/返回了别的目录、目录被移走）都作废，免得选中落到别的标签页上、清掉那里的文件选择。
+ *
+ * @param tabId 单击时的活动标签页
+ * @param path 被点的目录
+ * @returns 是否继续选中
+ */
+function folderClickStillValid(tabId: string, path: string): boolean {
+  if (fileStore.activeTabId !== tabId || fileStore.browseMode !== 'explorer') return false
+  return fileStore.childDirs.some(item => item.path === path)
+}
+
+/**
+ * 单击目录卡片：FOLDER_CLICK_DELAY 之后选中这个目录（详情栏显示目录详情），并退出多选模式。
+ * 双击的第二下（event.detail > 1）不再排，交给 dblclick 进入目录。
+ * 计时器记下单击时的标签页，到点时核对（见 folderClickStillValid），并显式作用在那个标签页上。
+ *
+ * @param dir 被点的目录
+ * @param event 点击事件
+ */
+function handleFolderClick(dir: ChildDir, event: MouseEvent) {
+  if (event.detail > 1) return
+  cancelFolderClick()
+  const tabId = fileStore.activeTabId
+  folderClickTimer = setTimeout(() => {
+    folderClickTimer = null
+    if (!folderClickStillValid(tabId, dir.path)) return
+    fileStore.selectFolder(dir.path, tabId)
+    multiSelectMode.value = false
+  }, FOLDER_CLICK_DELAY)
+}
+
+// 切换标签页或浏览模式时，还没生效的目录单击直接作废
+watch([() => fileStore.activeTabId, () => fileStore.browseMode], () => cancelFolderClick())
+
+/** 目录网格的 Tab 入口：选中的目录，没有时第一个目录 */
+function dirTabIndex(dir: ChildDir): number {
+  return (fileStore.activeFolder?.path ?? fileStore.childDirs[0]?.path) === dir.path ? 0 : -1
+}
+
+/**
+ * 目录卡片上的键盘操作：Enter 进入，空格选中（立即，不等双击判定），左右方向键在目录之间移动并选中。
+ *
+ * @param dir 获得焦点的目录
+ * @param event 键盘事件
+ */
+async function handleDirKey(dir: ChildDir, event: KeyboardEvent) {
+  if ((event.target as HTMLElement).closest('button,input,textarea,select,[contenteditable="true"]')) return
+  if (event.key === 'Enter') { event.preventDefault(); handleExplorerOpenDir(dir); return }
+  if (event.key === ' ') {
+    event.preventDefault()
+    cancelFolderClick()
+    fileStore.selectFolder(dir.path)
+    multiSelectMode.value = false
+    return
+  }
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+  event.preventDefault()
+  const dirs = fileStore.childDirs
+  const index = dirs.findIndex(item => item.path === dir.path)
+  const target = dirs[Math.max(0, Math.min(dirs.length - 1, index + (event.key === 'ArrowLeft' ? -1 : 1)))]
+  if (!target) return
+  cancelFolderClick()
+  fileStore.selectFolder(target.path)
+  await nextTick()
+  const cell = [...(scrollerRef.value?.querySelectorAll<HTMLElement>('.explorer-dir-cell') ?? [])]
+    .find(item => item.dataset.dirPath === target.path)
+  cell?.focus({ preventScroll: true })
+  cell?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
 
 // 读取当前视图的滚动位置。
@@ -1819,8 +2680,10 @@ function saveExplorerScroll() {
   if (cur) explorerScrollMap()[cur] = captureScroll()
 }
 
-// explorer 导航到目标层级：加载完成后恢复该层级上次的滚动位置（无记忆则置顶）
+// explorer 导航到目标层级：加载完成后恢复该层级上次的滚动位置（无记忆则置顶）。
+// 进入/返回目录、面包屑跳转都走这里：先取消旧层级里还没生效的目录单击
 async function explorerNavigate(folderPath: string) {
+  cancelFolderClick()
   await handleFolderSelect(folderPath)
   restoreScroll(explorerScrollMap()[folderPath] ?? 0)
 }
@@ -1910,6 +2773,8 @@ function resolveTabFolder(workspace: string): string {
 }
 
 function handleSwitchWorkspaceFromTree(wsPath: string) {
+  // 固定的标签页不改写成别的工作区：切到该工作区已有的标签页，没有就新建
+  if (fileStore.divertPinnedTab({ workspace: wsPath, isGlobalView: false })) return
   // 全局视图中点击工作区节点 → 切换到该工作区标签页
   appStore.switchWorkspace(wsPath)
   tagStore.loadTags(wsPath)
@@ -1934,6 +2799,7 @@ function handleFileDragStart(file: FileSummary, event: DragEvent) {
     kind: 'file',
     fileIds,
     label: fileIds.length > 1 ? `${fileIds.length} 个文件` : file.name,
+    noCopy: inLibraryView.value,
   })
 }
 
@@ -1990,7 +2856,7 @@ function handleExplorerDragOver(event: DragEvent) {
   event.preventDefault()
   explorerDropActive.value = true
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = event.ctrlKey || event.metaKey ? 'copy' : 'move'
+    event.dataTransfer.dropEffect = itemDropEffect(event)
   }
 }
 
@@ -2045,9 +2911,13 @@ function onFileContextMenuVisibleChange(val: boolean) {
 }
 
 // ===== explorer 目录右键菜单 =====
+// 右键目录先选中它（与右键文件先选中该文件一致），详情栏随之显示目录详情
 
 function handleDirContextMenu(dir: ChildDir, event: MouseEvent) {
   window.dispatchEvent(new Event('close-context-menus'))
+  cancelFolderClick()
+  fileStore.selectFolder(dir.path)
+  multiSelectMode.value = false
   contextMenuTargetDir.value = dir
   fileContextMenuAnchor.style.left = `${event.clientX}px`
   fileContextMenuAnchor.style.top = `${event.clientY}px`
@@ -2055,80 +2925,38 @@ function handleDirContextMenu(dir: ChildDir, event: MouseEvent) {
   dirContextMenuVisible.value = true
 }
 
-// 应用封面并刷新当前 explorer 视图
-async function applyDirCover(folderPath: string, coverPath: string) {
-  try {
-    await folderApi.setCover(folderPath, coverPath, appStore.currentWorkspace || undefined)
-    ElMessage.success('已设置目录封面')
-    if (fileStore.currentFolderPath) {
-      await fileStore.loadFolderContents(fileStore.currentFolderPath)
-    }
-  } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '设置封面失败')
-  }
+/** 右键菜单「打开」：进入这个目录 */
+function openContextDir() {
+  const dir = contextMenuTargetDir.value
+  dirContextMenuVisible.value = false
+  if (dir) handleExplorerOpenDir(dir)
 }
 
-// 从目录内文件中选择封面：拉取该目录的媒体文件供挑选
-async function chooseCoverFromFolder() {
+/** 右键菜单「在资源管理器中显示」：打开上级目录并选中它 */
+async function showDirInExplorer() {
   const dir = contextMenuTargetDir.value
   dirContextMenuVisible.value = false
   if (!dir) return
   try {
-    // 拉取该目录的直接子文件，过滤出可缩略图的图片/视频
-    const result = await folderApi.getContents(dir.path, 0, 500, 'name', false, false)
-    const media = result.files.filter((f) => f.type === 'image' || f.type === 'video')
-    if (!media.length) {
-      ElMessage.warning('该目录内没有可作为封面的图片或视频')
-      return
-    }
-    coverPickerDir.value = dir
-    coverPickerFiles.value = media
-    showCoverPicker.value = true
-  } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '读取目录内容失败')
+    const parent = dir.path.replace(/[/\\]+$/, '').replace(/[/\\][^/\\]+$/, '') || dir.path
+    await invoke('open_folder', { path: parent, filePath: dir.path })
+  } catch {
+    ElMessage.error('无法打开资源管理器')
   }
 }
 
-// 从选择器中选定某个文件作为封面
-async function selectCoverFile(file: FileSummary) {
-  const dir = coverPickerDir.value
-  showCoverPicker.value = false
-  if (!dir) return
-  await applyDirCover(dir.path, file.path)
-}
-
-// 封面选择器缩略图 URL
-function coverPickerThumb(fileId: number): string {
-  return thumbnailApi.getThumbnailUrl(fileId, 'small')
-}
-
-// 选择本地任意图片作为封面（Tauri 文件对话框）
-async function chooseCoverFromLocal() {
+/**
+ * 右键菜单「更换封面…」：选中这个目录，详情栏关着时打开它；「更换封面」按钮与 DLG-09 在目录详情区（UI-09-07）里。
+ * 用户关掉了详情栏时，靠这一项找回更换封面。窗口太窄（<768px）时详情栏不显示，给出提示。
+ */
+function openDirCoverSettings() {
   const dir = contextMenuTargetDir.value
   dirContextMenuVisible.value = false
   if (!dir) return
-  try {
-    const selected = await invoke<string | null>('open_file_dialog', { extension: null })
-    if (!selected) return
-    await applyDirCover(dir.path, selected.replace(/\\/g, '/'))
-  } catch (error: any) {
-    ElMessage.error('选择文件失败')
-  }
-}
-
-// 清除自定义封面
-async function clearDirCover() {
-  const dir = contextMenuTargetDir.value
-  dirContextMenuVisible.value = false
-  if (!dir) return
-  try {
-    await folderApi.clearCover(dir.path)
-    ElMessage.success('已清除自定义封面')
-    if (fileStore.currentFolderPath) {
-      await fileStore.loadFolderContents(fileStore.currentFolderPath)
-    }
-  } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '清除封面失败')
+  fileStore.selectFolder(dir.path)
+  if (!appStore.detailPanelVisible) appStore.toggleDetailPanel()
+  if (typeof window !== 'undefined' && window.innerWidth < 768) {
+    ElMessage.info('窗口太窄，详情栏已隐藏；加宽窗口后可在详情栏更换封面')
   }
 }
 
@@ -2190,6 +3018,7 @@ async function openMoveDialog() {
 
 async function openCopyDialog() {
   fileContextMenuVisible.value = false
+  if (inLibraryView.value) return
   fileOpMode.value = 'copy'
   fileOpFolderSource.value = null
   fileOpTargetWorkspace.value = appStore.currentWorkspace || appStore.workspaces[0] || ''
@@ -2235,9 +3064,13 @@ async function loadFileOpFolderTree() {
   try {
     const result = await folderApi.getTree(ws)
     fileOpFolderTree.value = result.folders
+    fileOpRootFileCount.value = workspaceFileCount(result)
+    fileOpRootDirectFileCount.value = result.root_file_count || 0
   } catch {
     ElMessage.error('加载目录失败')
     fileOpFolderTree.value = []
+    fileOpRootFileCount.value = 0
+    fileOpRootDirectFileCount.value = 0
   } finally {
     fileOpTreeLoading.value = false
     await nextTick()
@@ -2339,6 +3172,208 @@ async function showInExplorer() {
   }
 }
 
+/**
+ * 右键菜单「在工作区中显示」（仅媒体库视角）：新开一个工作区视角的标签页，进到文件所在目录，
+ * 选中它并滚到它面前。标签页已满时由标签栏给出提示（见 fileStore.tabLimitHits）。
+ */
+async function showInWorkspace() {
+  fileContextMenuVisible.value = false
+  const file = contextMenuTargetFile.value
+  if (!file) return
+  const result = await fileStore.revealFileInWorkspace(file)
+  if (result.status === 'no-workspace') {
+    ElMessage.warning('文件不在任何工作区内')
+    return
+  }
+  if (result.status !== 'shown') return
+  await scrollToRevealedFile(file.id, result.tabId)
+}
+
+/**
+ * 排在已排下的滚动恢复之后：restoreScroll 先等 nextTick、再在 requestAnimationFrame 里赋值，
+ * 同一帧的 rAF 回调按注册顺序执行，这里注册得更晚，就跑在它后面。
+ */
+function afterScrollRestore(): Promise<void> {
+  return nextTick().then(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())))
+}
+
+/**
+ * 「在工作区中显示」选中文件后把文件区滚到它面前。
+ *
+ * 要等 switchTab 与目录重载排下的滚动恢复跑完再滚，否则会被它们（新标签页恢复到 0）冲回去；
+ * 滚之前同目录又在重载（蜂巢挂载后的 select）时，等它落地再来，免得它恢复加载前的位置。
+ * 资源管理器是普通滚动容器，按卡片元素滚；其余是虚拟列表，按下标滚。
+ *
+ * @param fileId 文件 id
+ * @param tabId 新标签页 id；期间切走了标签页就不滚，选中留在那个标签页上
+ */
+async function scrollToRevealedFile(fileId: number, tabId: string) {
+  if (!(await whenScrollSettled(tabId))) return
+  const index = fileStore.files.findIndex(item => item.id === fileId)
+  if (index === -1) return
+  if (fileStore.browseMode === 'explorer') {
+    scrollerRef.value?.querySelector<HTMLElement>(`[data-file-id="${fileId}"]`)?.scrollIntoView({ block: 'center' })
+  } else {
+    scrollerAreaRef.value?.scrollToFile(index)
+  }
+}
+
+/**
+ * 等到可以放心改滚动位置：排在已排下的滚动恢复之后；标签页正在加载就等它落地再来一遍
+ * （重载落地后会把滚动恢复到加载前的位置，抢在它前面滚会被冲回去）。
+ *
+ * @param tabId 发起时的标签页 id
+ * @returns 可以滚了为 true；期间切走了标签页，或者等了三轮还在加载，为 false
+ */
+async function whenScrollSettled(tabId: string): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await afterScrollRestore()
+    if (fileStore.activeTabId !== tabId) return false
+    if (!fileStore.activeTab.isLoading) return true
+    await new Promise<void>(resolve => {
+      const stop = watch(
+        () => !fileStore.activeTab.isLoading || fileStore.activeTabId !== tabId,
+        done => { if (done) { stop(); resolve() } },
+      )
+    })
+  }
+  return false
+}
+
+// ── 定位到选中项（UI-07 批量操作栏的「定位」按钮）──
+// 按钮在 BrowserContextBar 里，滚动能力在这里：挂载时把 locateSelection 注册给 store（registerScrollHooks），
+// 按钮调 fileStore.locateSelection()。挑哪一个由 utils/locate.ts 的纯函数决定，这里只负责量位置与滚动
+
+// 一次定位还没做完（在等加载落地）时不接下一次：否则两次点击会连滚两下，跳过最近的那一个
+let locating = false
+
+/** 文件区的视口；没有文件区（媒体库停在取值墙上）或还没挂载时为空 */
+function locateViewport(): LocateViewport | null {
+  if (fileStore.browseMode !== 'explorer') return scrollerAreaRef.value?.getViewport() ?? null
+  const el = scrollerRef.value
+  if (!el) return null
+  return { scrollTop: el.scrollTop, height: el.clientHeight, maxScroll: Math.max(0, el.scrollHeight - el.clientHeight) }
+}
+
+/**
+ * 元素顶边在滚动容器内容里的偏移。
+ *
+ * 沿定位祖先累加 offsetTop，不受滚动位置和进行中的 FLIP 位移（transform）影响；
+ * 走不到滚动容器时（它不是定位元素）退回按视口坐标换算。
+ *
+ * @param el 要量的元素
+ * @param root 滚动容器
+ * @returns 偏移（像素）
+ */
+function offsetTopWithin(el: HTMLElement, root: HTMLElement): number {
+  let top = 0
+  let node: HTMLElement | null = el
+  while (node && node !== root) {
+    top += node.offsetTop
+    node = node.offsetParent as HTMLElement | null
+  }
+  if (node === root) return top
+  return el.getBoundingClientRect().top - root.getBoundingClientRect().top - root.clientTop + root.scrollTop
+}
+
+/**
+ * 选中且已加载的文件各自在滚动内容里的位置，按列表顺序。
+ *
+ * 每次现算，不缓存下标：选择被框选、勾选就地增删，未整理清单里取消选中还会让列表当场变短。
+ * 虚拟列表里卡片不一定在 DOM 里，按行几何量算；资源管理器不虚拟化、上方还有目录卡片，直接量单元格。
+ */
+function locateCandidates(): { id: number; box: LocateBox }[] {
+  const selected = fileStore.selectedIds
+  const found: { id: number; box: LocateBox }[] = []
+  if (fileStore.browseMode === 'explorer') {
+    const root = scrollerRef.value
+    if (!root) return found
+    for (const cell of root.querySelectorAll<HTMLElement>('.explorer-file-cell')) {
+      const id = Number(cell.dataset.fileId)
+      if (selected.has(id)) found.push({ id, box: { top: offsetTopWithin(cell, root), height: cell.offsetHeight } })
+    }
+    return found
+  }
+  const geometry = scrollerAreaRef.value?.getRowGeometry()
+  if (!geometry) return found
+  const { top, rowHeight, inset } = geometry
+  const columns = Math.max(1, geometry.columns)
+  fileStore.files.forEach((file, index) => {
+    if (!selected.has(file.id)) return
+    found.push({
+      id: file.id,
+      box: { top: top + Math.floor(index / columns) * rowHeight + inset, height: rowHeight - inset * 2 },
+    })
+  })
+  return found
+}
+
+/**
+ * 把文件区滚到选中的文件面前，并让它的卡片闪一下。
+ *
+ * 多个选中时去离视口最近的那个；眼前已经有选中的就不滚动，只闪它
+ * （规则见 pickLocateTarget）。滚动是瞬移到垂直居中，与「随便挑一部」一致。
+ * 只滚动：不改选择、不改活动文件、不开合详情栏。目标靠近已加载的末尾时会顺带加载下一页，
+ * 与手动滚到那里一样。
+ *
+ * @param options focus 为真时把键盘焦点移到目标卡片上，Delete、F2、Esc、方向键随即可用
+ *   （此后按方向键会把多选换成单选，是文件格导航原有的行为）
+ * @returns 是否定位到了某个文件
+ */
+async function locateSelection(options?: LocateOptions): Promise<boolean> {
+  if (locating) return false
+  locating = true
+  // 点下去那一刻的焦点：等加载落地的这段时间里用户把焦点移到了别处（比如去输入框里打字），就不再抢
+  const focusedAtStart = typeof document !== 'undefined' ? document.activeElement : null
+  try {
+    const tabId = fileStore.activeTabId
+    // 刚恢复过滚动位置的一小段时间里触底加载被抑制（restoringScroll）：等它解除再滚，
+    // 否则目标正好在已加载的末尾时，这一次触底通知会被吞掉。
+    // 等的这一小段里同一标签页可能又开始重载（它发请求时记下的是现在的位置，落地后会恢复回去），
+    // 所以解除后回头再确认一遍没有在途的重载与滚动恢复
+    for (let round = 0; round < 3; round++) {
+      if (!(await whenScrollSettled(tabId))) return false
+      if (!restoringScroll) break
+      for (let wait = 0; wait < 5 && restoringScroll; wait++) {
+        await new Promise<void>(resolve => setTimeout(resolve, 40))
+      }
+    }
+    if (fileStore.activeTabId !== tabId) return false
+    const view = locateViewport()
+    const candidates = locateCandidates()
+    if (!view || !candidates.length) return false
+    const active = fileStore.activeId
+    const picked = pickLocateTarget(
+      candidates.map(item => item.box),
+      view,
+      active === null ? -1 : candidates.findIndex(item => item.id === active),
+    )
+    if (!picked) return false
+    const target = candidates[picked.index]
+    if (picked.scroll) {
+      const top = centeredScrollTop(target.box, view)
+      if (fileStore.browseMode === 'explorer') {
+        if (scrollerRef.value) scrollerRef.value.scrollTop = top
+      } else {
+        // sync：立即按新位置补齐可见行，下面才找得到目标卡片
+        scrollerAreaRef.value?.setScrollTop(top, { sync: true })
+      }
+    }
+    // 等目标行渲染出来
+    await nextTick()
+    await pulseFile(target.id)
+    const focused = typeof document !== 'undefined' ? document.activeElement : null
+    if (options?.focus && (focused === focusedAtStart || !focused || focused === document.body)) {
+      scrollerRef.value
+        ?.querySelector<HTMLElement>(`[role="option"][data-file-id="${target.id}"]`)
+        ?.focus({ preventScroll: true })
+    }
+    return true
+  } finally {
+    locating = false
+  }
+}
+
 async function deleteContextMenuFiles() {
   fileContextMenuVisible.value = false
   if (fileStore.activeTab.queryError) return
@@ -2377,9 +3412,35 @@ function handleFileDragLeave(fileId: number) {
   }
 }
 
+/**
+ * 标签所属的浏览维度：沿父链往上找第一个维度（取值，或历史数据里取值下面更深的标签）。
+ *
+ * @param tagId 标签 id
+ * @returns 所属的维度；不在维度下面时为 undefined
+ */
+function facetAbove(tagId: number) {
+  const seen = new Set<number>()
+  let current = tagStore.getTagById(tagId)
+  while (current?.parent_id != null && !seen.has(current.parent_id)) {
+    seen.add(current.parent_id)
+    current = tagStore.getTagById(current.parent_id)
+    if (isFacetTag(current)) return current
+  }
+  return undefined
+}
+
 async function handleFileDrop(file: FileSummary, event: DragEvent) {
   const draggedTagId = getDraggedTagId(event)
   if (draggedTagId === null) {
+    return
+  }
+
+  // 浏览维度本身不能加给文件，只能加它下面的取值
+  const dragged = tagStore.getTagById(draggedTagId)
+  if (isFacetTag(dragged)) {
+    ElMessage.warning(`「${dragged!.name}」是浏览维度，不能直接加给文件，请拖它下面的取值`)
+    clearDropIndicators()
+    clearTagDragState()
     return
   }
 
@@ -2388,73 +3449,95 @@ async function handleFileDrop(file: FileSummary, event: DragEvent) {
     : [file.id]
 
   try {
-    await tagStore.assignTagsToFiles(targetFileIds, [draggedTagId])
+    const result = await tagStore.assignTagsToFiles(targetFileIds, [draggedTagId])
     const tag = tagStore.getTagById(draggedTagId)
+    const replaced = result.replaced_files ?? 0
+    // 不可交叉维度的取值：后端替换了文件在该维度下原有的取值，本地 tag_ids 已由 assignTagsToFiles 同步
+    const facet = replaced > 0 ? facetAbove(draggedTagId) : undefined
     ElMessage.success(
-      targetFileIds.length > 1
-        ? `已为 ${targetFileIds.length} 个文件添加标签「${tag?.name || '未命名标签'}」`
-        : `已为文件添加标签「${tag?.name || '未命名标签'}」`
+      facet
+        ? `已把「${tag?.name || '未命名标签'}」设为文件的「${facet.name}」，替换了 ${replaced} 个文件原有的取值`
+        : targetFileIds.length > 1
+          ? `已为 ${targetFileIds.length} 个文件添加标签「${tag?.name || '未命名标签'}」`
+          : `已为文件添加标签「${tag?.name || '未命名标签'}」`
     )
-  } catch (error) {
+  } catch (error: any) {
     console.error('Failed to drop tag onto file:', error)
-    ElMessage.error('拖拽标签到文件失败')
+    ElMessage.error(error?.response?.data?.detail || '拖拽标签到文件失败')
   } finally {
     clearDropIndicators()
     clearTagDragState()
   }
 }
 
-function handleExternalDragEnter(event: DragEvent) {
-  if (isTagDragInProgress() || hasTagDrag(event)) {
-    // 标签拖拽进入：设置允许拖放，避免禁止图标
-    if (event.dataTransfer) {
-      event.dataTransfer.dropEffect = 'copy'
-    }
-    return
-  }
-
-  if (hasExternalFiles(event)) {
-    externalDropActive.value = true
+/** 标签拖拽经过文件浏览区：设置允许拖放，避免显示禁止图标 */
+function handleTagDragOver(event: DragEvent) {
+  if ((isTagDragInProgress() || hasTagDrag(event)) && event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'copy'
   }
 }
 
+/**
+ * 外部文件拖到文件浏览区上方。
+ *
+ * 挂在捕获阶段：文件卡片、目录卡片等子元素的 dragover/drop 处理器会 stopPropagation，
+ * 冒泡阶段在卡片上方收不到事件。认出是外部文件后就地处理并截住，不再交给子元素。
+ * 媒体库视角下拒收（禁止图标，不显示高亮）。
+ */
 function handleExternalDragOver(event: DragEvent) {
-  if (isTagDragInProgress() || hasTagDrag(event)) {
-    // 标签拖拽经过：设置允许拖放，避免禁止图标
-    if (event.dataTransfer) {
-      event.dataTransfer.dropEffect = 'copy'
-    }
-    return
-  }
-
-  if (hasExternalFiles(event)) {
-    externalDropActive.value = true
-    if (event.dataTransfer) {
-      event.dataTransfer.dropEffect = currentImportDirectory.value ? 'move' : 'none'
-    }
+  if (!isExternalFileDrag(event)) return
+  event.preventDefault()
+  event.stopPropagation()
+  const blocked = externalDropBlocked.value
+  externalDropActive.value = !blocked
+  // 推不出目标目录（全局视图停在根层级）：仍显示高亮写明原因（externalDropHint），但拒收
+  const refused = blocked || externalDropTargetMissing.value
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = refused ? 'none' : 'copy'
   }
 }
 
+/** 拖出文件浏览区（含拖出窗口、按 Esc 取消）时撤掉高亮；在子元素之间移动不算 */
 function handleExternalDragLeave(event: DragEvent) {
-  if (event.currentTarget === event.target) {
-    externalDropActive.value = false
-  }
+  const to = event.relatedTarget as Node | null
+  if (to && (event.currentTarget as HTMLElement).contains(to)) return
+  externalDropActive.value = false
 }
 
+/** 外部文件落在文件浏览区：读出文件与目录结构，全部文件模式下让用户选目录，其他模式直接复制进当前目录 */
 async function handleExternalDrop(event: DragEvent) {
-  if (isTagDragInProgress() || hasTagDrag(event)) {
-    clearDropIndicators()
-    return
-  }
-
-  const paths = normalizeDroppedPaths(getDroppedFilePaths(event))
+  if (!isExternalFileDrag(event)) return
+  event.preventDefault()
+  event.stopPropagation()
   externalDropActive.value = false
+  if (externalDropBlocked.value) return
 
-  if (!paths.length) {
-    return
+  // 读取期间占住，不接新的拖入与粘贴；进入 startImport 之前复位
+  dropReading.value = true
+  let hint: { close: () => void } | null = null
+  let hintTimer: ReturnType<typeof setTimeout> | null = null
+  let items: DroppedItems
+  try {
+    // 取条目必须在事件处理函数里同步进行，所以先调用、后等待
+    const reading = collectDroppedItems(event.dataTransfer)
+    // 目录很大时遍历要一会儿，超过片刻才提示，免得小文件拖入时闪一下
+    hintTimer = setTimeout(() => {
+      hint = ElMessage.info({ message: '正在读取拖入的内容…', duration: 0 })
+    }, 400)
+    items = await reading
+  } finally {
+    if (hintTimer) clearTimeout(hintTimer)
+    ;(hint as { close: () => void } | null)?.close()
+    dropReading.value = false
   }
 
-  await promptImportTarget(paths)
+  // 读取期间用户可能切走了视图、打开了弹窗，或者开始了另一次导入：放弃这次拖入
+  if (externalDropBlocked.value) return
+  if (!items.files.length && !items.folders.length) {
+    ElMessage.warning('没有读到可复制的文件')
+    return
+  }
+  await startImport(items, 'drop')
 }
 </script>
 
@@ -2466,7 +3549,8 @@ async function handleExternalDrop(event: DragEvent) {
 }
 
 .browser-view.external-drop-active::after {
-  content: '拖入文件后选择要移动到的目录';
+  /* 文案随浏览模式变：全部文件模式选目录，其他模式复制进当前目录（externalDropHint） */
+  content: attr(data-drop-hint);
   position: absolute;
   inset: 16px;
   border: 2px dashed var(--color-accent);
@@ -2596,48 +3680,6 @@ async function handleExternalDrop(event: DragEvent) {
   margin-top: 12px;
   color: var(--color-text-tertiary);
   font-size: 13px;
-}
-
-/* 目录封面选择器网格 */
-.cover-picker-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, 120px);
-  gap: 12px;
-  justify-content: center;
-  max-height: 420px;
-  overflow-y: auto;
-}
-
-.cover-picker-cell {
-  display: flex;
-  flex-direction: column;
-  cursor: pointer;
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  border: 2px solid transparent;
-  transition: border-color 0.15s, transform 0.15s;
-}
-
-.cover-picker-cell:hover {
-  border-color: var(--color-accent);
-  transform: translateY(-2px);
-}
-
-.cover-picker-cell img {
-  width: 120px;
-  height: 120px;
-  object-fit: cover;
-  display: block;
-  background: var(--color-bg-secondary);
-}
-
-.cover-picker-name {
-  padding: 4px 6px;
-  font-size: 11px;
-  color: var(--color-text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 
@@ -2823,6 +3865,65 @@ async function handleExternalDrop(event: DragEvent) {
   font-size: 14px;
 }
 
+/* 媒体库的文件区上面还有维度条，滚动容器占满剩下的高度：加载提示浮在列表底部，不挤占列表 */
+.library-load-more {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  pointer-events: none;
+  background: linear-gradient(to top, var(--color-bg-primary), transparent);
+}
+
+/* 维度条右端的动作按钮：与左边的页签区分开，用描边而不是填充 */
+.rail-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  height: 32px;
+  margin-left: 6px;
+  padding: 0 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  background: var(--color-bg-primary);
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  transition: border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+
+.rail-action:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.rail-action:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.rail-action:disabled {
+  opacity: 0.5;
+}
+
+.rail-action:active:not(:disabled) .rail-action-icon {
+  rotate: 180deg;
+  transition: rotate var(--motion-base) var(--ease-out);
+}
+
+/* 窄窗口里维度条挤，按钮只留图标 */
+@media (max-width: 640px) {
+  .rail-action {
+    padding: 0 9px;
+  }
+
+  .rail-action span {
+    display: none;
+  }
+}
+
 .loading-icon {
   animation: rotate 1s linear infinite;
 }
@@ -2944,6 +4045,31 @@ async function handleExternalDrop(event: DragEvent) {
   margin: 0;
   color: var(--color-text-secondary);
   line-height: 1.6;
+}
+
+.import-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.import-progress :deep(.el-progress) {
+  flex: 1 1 auto;
+}
+
+.import-progress-text {
+  flex: none;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 复制进行中：目标目录不能再改 */
+.import-dialog-body.is-importing .import-target-summary-card,
+.import-dialog-body.is-importing .create-folder-panel,
+.import-dialog-body.is-importing .import-tree-panel {
+  pointer-events: none;
+  opacity: 0.6;
 }
 
 .import-dialog-workspace {

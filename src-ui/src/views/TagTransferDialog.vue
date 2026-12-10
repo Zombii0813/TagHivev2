@@ -40,6 +40,7 @@
       <div class="preview-summary">
         预计：创建 {{ summaryHint.tagsCreate }} 个标签 ·
         复用 {{ summaryHint.tagsReuse }} 个标签 ·
+        <template v-if="summaryHint.tagsMerge">并入取值 {{ summaryHint.tagsMerge }} 个标签 · </template>
         关联 {{ summaryHint.filesLink }} 个文件 ·
         跳过 {{ summaryHint.filesSkip }} 个文件
       </div>
@@ -51,6 +52,24 @@
         <template #sub-title>
           <div>新建标签 {{ summary.tags_created }} 个，复用 {{ summary.tags_reused }} 个</div>
           <div>关联文件 {{ summary.files_linked }} 个，跳过 {{ summary.files_skipped }} 个</div>
+          <!-- 标签包里带着媒体库或片名时才多说这一行 -->
+          <div v-if="summary.libraries_created || summary.meta_written">
+            新建媒体库 {{ summary.libraries_created }} 个，写入片名 {{ summary.meta_written }} 条
+          </div>
+          <!-- 包里有直接挂在维度上的关联时才多说这两行 -->
+          <template v-if="summary.facet_links_dropped">
+            <div>未导入指向浏览维度本身的关联 {{ summary.facet_links_dropped }} 条</div>
+            <div class="done-hint">
+              浏览维度不能直接加给文件，只能加它下面的取值；只有这种关联的文件记录计在上面的「跳过」里
+            </div>
+          </template>
+          <!-- 不可交叉的维度里本地已有别的取值（或包里同一条记录带着多个取值）时才多说这一行 -->
+          <template v-if="summary.single_value_skipped">
+            <div>不可交叉的维度里未覆盖的关联 {{ summary.single_value_skipped }} 条</div>
+            <div class="done-hint">
+              这些维度一个文件只有一个取值：本地已有取值的保留本地，同一条记录的第二个取值不导入
+            </div>
+          </template>
         </template>
       </el-result>
     </div>
@@ -116,10 +135,16 @@ const conflictCount = computed(() =>
 )
 
 const summaryHint = computed(() => {
-  if (!preview.value) return { tagsCreate: 0, tagsReuse: 0, filesLink: 0, filesSkip: 0 }
+  if (!preview.value) return { tagsCreate: 0, tagsReuse: 0, tagsMerge: 0, filesLink: 0, filesSkip: 0 }
   let tagsReuse = 0
   let tagsCreate = 0
+  let tagsMerge = 0
   for (const t of preview.value.tags) {
+    // 维度下只有一层：更深的标签导入时并入所属取值，既不新建也不复用
+    if (t.merged_into_value) {
+      tagsMerge++
+      continue
+    }
     const decision = tagDecisions.value[t.export_id]?.strategy
     if (t.conflict && (decision === 'skip' || decision === 'merge' || !decision)) {
       tagsReuse++
@@ -141,7 +166,7 @@ const summaryHint = computed(() => {
     else filesLink += ids.length
   }
   filesSkip += preview.value.unmatched.length
-  return { tagsCreate, tagsReuse, filesLink, filesSkip }
+  return { tagsCreate, tagsReuse, tagsMerge, filesLink, filesSkip }
 })
 
 // 监听父组件触发的 initialAction，按动作分流；中间步骤不再有 idle 弹窗
@@ -316,5 +341,9 @@ function handleClosed() {
 }
 .transfer-done {
   padding: 24px 0;
+}
+.done-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 </style>

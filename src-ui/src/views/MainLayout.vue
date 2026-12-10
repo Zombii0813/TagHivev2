@@ -1,5 +1,5 @@
 <template>
-  <div class="app-shell" :class="{ 'density-compact': appStore.compactDensity, 'is-resizing': resizing }" :style="{ '--sidebar-width': appStore.sidebarWidth + 'px', '--detail-panel-width': appStore.detailWidth + 'px' }">
+  <div class="app-shell" :class="{ 'is-resizing': resizing }" :style="{ '--sidebar-width': appStore.sidebarWidth + 'px', '--detail-panel-width': appStore.detailWidth + 'px', '--toolbar-height': toolbarHeight + 'px' }">
     <AppMenuBar @command="handleMenuCommand" />
     <div class="main-layout" @dragover="handleLayoutDragOver">
     <!-- 侧边栏 -->
@@ -17,7 +17,7 @@
         <!-- 全局视图按钮 -->
         <div
           class="workspace-item workspace-global"
-          :class="{ active: appStore.isGlobalView }"
+          :class="{ active: appStore.isGlobalView && !inLibrary }"
           @click="handleSetGlobalView()"
           :title="'全局视图（跨所有工作区）'"
           v-if="appStore.workspaces.length > 1"
@@ -32,7 +32,7 @@
           v-for="ws in appStore.workspaces"
           :key="ws"
           class="workspace-item"
-          :class="{ active: !appStore.isGlobalView && appStore.activeWorkspace === ws, 'drop-active': dropActiveWs === ws }"
+          :class="{ active: !inLibrary && !appStore.isGlobalView && appStore.activeWorkspace === ws, 'drop-active': dropActiveWs === ws }"
           @click="handleSwitchWorkspace(ws)"
           :title="ws"
           @dragover="onWorkspaceDragOver(ws, $event)"
@@ -62,6 +62,14 @@
       </div>
       </Transition>
 
+      <!-- 媒体库列表：媒体库不属于任何工作区，切换工作区时不变；点一个库就切到媒体库视角。
+           侧栏折叠或窗口很窄时收成一组图标，仍是进出媒体库的入口 -->
+      <Transition name="th-fade">
+        <LibrarySidebarPanel v-show="appStore.workspaces.length > 0" :collapsed="appStore.sidebarCollapsed || isMobile" />
+      </Transition>
+
+      <!-- 标签区：展开时是标签面板，折叠时是叠在同一块地方的标签图标列；媒体库图标在它上面，不被盖住 -->
+      <div class="sidebar-body">
       <div class="sidebar-content">
         <TagPanel />
       </div>
@@ -71,13 +79,13 @@
         <el-tooltip
           v-for="node in collapsedTagFlatList"
           :key="node.tag.id"
-          :content="node.tag.name"
+          :content="collapsedTagTitle(node)"
           placement="right"
           :show-after="200"
         >
           <div
             class="collapsed-tag-item"
-            :class="{ selected: tagStore.isTagActive(node.tag.id), 'is-child': node.depth > 0 }"
+            :class="{ selected: isCollapsedTagLit(node.tag.id), 'is-child': node.depth > 0, 'has-lit-inside': collapsedHiddenLit(node) > 0 }"
             :style="{
               borderColor: node.tag.color,
               backgroundColor: node.tag.color + '25',
@@ -85,10 +93,13 @@
             }"
             @click="handleCollapsedTagClick(node.tag.id)"
           >
-            <span v-if="node.tag.icon" class="collapsed-tag-emoji">{{ node.tag.icon }}</span>
+            <!-- 维度与标签树（UI-02-06）一样用统一的维度图标，不看标签自己设的图标 -->
+            <FacetIcon v-if="isFacetTag(node.tag)" :color="node.tag.color" :size="18" />
+            <span v-else-if="node.tag.icon" class="collapsed-tag-emoji">{{ node.tag.icon }}</span>
             <span v-else class="collapsed-tag-dot" :style="{ backgroundColor: node.tag.color }"></span>
           </div>
         </el-tooltip>
+      </div>
       </div>
     </aside>
 
@@ -116,7 +127,7 @@
             @click="handleRescan"
             :loading="fileStore.isScanning"
             :disabled="appStore.workspaces.length === 0"
-            :title="appStore.isGlobalView ? '重新扫描所有工作区' : '重新扫描工作区'"
+            :title="inLibrary ? '重新扫描媒体库所在的工作区' : appStore.isGlobalView ? '重新扫描所有工作区' : '重新扫描工作区'"
           />
 
           <!-- 排序下拉菜单 -->
@@ -130,12 +141,21 @@
             </el-button>
             <template #dropdown>
               <el-dropdown-menu>
+                <!-- 媒体库里「名称」按片名排（没有片名的按文件名），另有按年份 -->
                 <el-dropdown-item command="name_asc">
-                  <el-icon><Sort /></el-icon> 名称升序
+                  <el-icon><Sort /></el-icon> {{ nameSortWord }}升序
                 </el-dropdown-item>
                 <el-dropdown-item command="name_desc">
-                  <el-icon><SortDown /></el-icon> 名称降序
+                  <el-icon><SortDown /></el-icon> {{ nameSortWord }}降序
                 </el-dropdown-item>
+                <template v-if="fileStore.browseMode === 'library'">
+                  <el-dropdown-item divided command="year_desc">
+                    <el-icon><SortDown /></el-icon> 年份降序（最新）
+                  </el-dropdown-item>
+                  <el-dropdown-item command="year_asc">
+                    <el-icon><Sort /></el-icon> 年份升序（最早）
+                  </el-dropdown-item>
+                </template>
                 <el-dropdown-item divided command="modified_at_desc">
                   <el-icon><SortDown /></el-icon> 日期降序（最新）
                 </el-dropdown-item>
@@ -158,8 +178,10 @@
             </template>
           </el-dropdown>
 
-          <!-- 浏览模式切换：点击展开下拉，横向图标选择 -->
+          <!-- 浏览模式切换：点击展开下拉，横向图标选择。浏览模式只用于工作区，
+               媒体库视角下不出现（媒体库从侧栏进，点侧栏的工作区回来） -->
           <el-dropdown
+            v-if="!inLibrary"
             ref="browseModeDropdownRef"
             trigger="click"
             popper-class="browse-mode-dropdown"
@@ -203,33 +225,86 @@
             />
           </el-button-group>
 
-          <!-- 卡片大小调整 -->
+          <!-- 卡片大小调整（UI-03-08）：点按钮开合、点面板外关闭；网格与列表固定紧凑密度，不再提供密度开关。
+               trigger="click" 由 popover 自己切换显隐，参考按钮上不要再写 @click 取反，否则点开即关 -->
           <el-popover
             v-if="fileStore.viewMode === 'grid'"
-            :visible="sizeSliderVisible"
-            placement="bottom"
-            :width="220"
-            @update:visible="sizeSliderVisible = $event"
+            v-model:visible="sizeSliderVisible"
+            trigger="click"
+            placement="bottom-end"
+            :width="248"
+            popper-class="size-slider-popover"
           >
             <template #reference>
               <el-button
+                :class="['size-slider-btn', { active: sizeSliderVisible }]"
                 :icon="ScaleToOriginal"
                 circle
-                :title="'调整卡片大小'"
-                @click="sizeSliderVisible = !sizeSliderVisible"
+                title="调整卡片大小"
               />
             </template>
-            <div class="size-slider-panel">
-              <span class="size-slider-label">卡片大小</span>
-              <el-switch v-model="appStore.compactDensity" active-text="紧凑密度" />
-              <el-slider
-                :model-value="fileStore.gridItemSize"
-                :min="80"
-                :max="320"
-                :step="8"
-                @update:model-value="fileStore.setGridItemSize($event as number)"
-              />
-              <span class="size-slider-value">{{ fileStore.gridItemSize }}px</span>
+            <div class="size-slider-panel" role="group" aria-label="卡片大小">
+              <!-- 标题行：名称、当前尺寸、恢复默认 -->
+              <div class="size-slider-head">
+                <span class="size-slider-title">卡片大小</span>
+                <span class="size-slider-value">{{ fileStore.gridItemSize }}<small>px</small></span>
+                <button
+                  type="button"
+                  class="size-slider-icon-btn"
+                  title="恢复默认大小"
+                  aria-label="恢复默认大小"
+                  :disabled="fileStore.gridItemSize === GRID_SIZE_DEFAULT"
+                  @click="fileStore.setGridItemSize(GRID_SIZE_DEFAULT)"
+                >
+                  <el-icon :size="14"><RefreshLeft /></el-icon>
+                </button>
+              </div>
+              <!-- 尺寸滑块：两端缩小/放大按钮，每次 ±16px -->
+              <div class="size-slider-track">
+                <button
+                  type="button"
+                  class="size-slider-icon-btn"
+                  title="缩小"
+                  aria-label="缩小"
+                  :disabled="fileStore.gridItemSize <= GRID_SIZE_MIN"
+                  @click="nudgeGridSize(-1)"
+                >
+                  <el-icon :size="14"><ZoomOut /></el-icon>
+                </button>
+                <el-slider
+                  :model-value="fileStore.gridItemSize"
+                  :min="GRID_SIZE_MIN"
+                  :max="GRID_SIZE_MAX"
+                  :step="GRID_SIZE_STEP"
+                  :show-tooltip="false"
+                  size="small"
+                  aria-label="卡片大小"
+                  @update:model-value="fileStore.setGridItemSize($event as number)"
+                />
+                <button
+                  type="button"
+                  class="size-slider-icon-btn"
+                  title="放大"
+                  aria-label="放大"
+                  :disabled="fileStore.gridItemSize >= GRID_SIZE_MAX"
+                  @click="nudgeGridSize(1)"
+                >
+                  <el-icon :size="14"><ZoomIn /></el-icon>
+                </button>
+              </div>
+              <!-- 预设档位：当前值恰好落在某档时高亮，否则都不高亮 -->
+              <div class="size-presets" role="radiogroup" aria-label="预设大小">
+                <button
+                  v-for="preset in GRID_SIZE_PRESETS"
+                  :key="preset.value"
+                  type="button"
+                  role="radio"
+                  :aria-checked="fileStore.gridItemSize === preset.value"
+                  :class="['size-preset', { active: fileStore.gridItemSize === preset.value }]"
+                  :title="`${preset.label}（${preset.value}px）`"
+                  @click="fileStore.setGridItemSize(preset.value)"
+                >{{ preset.label }}</button>
+              </div>
             </div>
           </el-popover>
 
@@ -303,7 +378,7 @@
       </footer>
     </main>
 
-    <!-- 隐藏详情时卸载组件，释放媒体流与播放器资源。
+    <!-- 隐藏详情时卸载组件，释放媒体流与播放器资源；清空选择时组件不卸载，播放器由 DetailPanel 自己释放。
          调节条与面板同处一个停靠容器，进出场动画作用在容器上：
          只做位移滑入/滑出，中列宽度在过程中只变化一次（见 .detail-slide-* 样式说明）。 -->
     <Transition name="detail-slide">
@@ -329,6 +404,9 @@
       :initial-action="tagTransferAction"
       @imported="onTagsImported"
     />
+
+    <!-- 媒体库的新建与设置（侧栏、空状态、取值页头等处经 libraryStore.openDialog 调起） -->
+    <LibraryDialog />
     </div>
   </div>
 </template>
@@ -359,18 +437,34 @@ import {
   MoreFilled,
   Plus,
   Close,
+  RefreshLeft,
+  ZoomIn,
+  ZoomOut,
 } from '@element-plus/icons-vue'
 
 import { useAppStore } from '../stores/app'
-import { useFileStore } from '../stores/files'
-import { useTagStore } from '../stores/tags'
+import {
+  GRID_SIZE_DEFAULT,
+  GRID_SIZE_MAX,
+  GRID_SIZE_MIN,
+  GRID_SIZE_PRESETS,
+  GRID_SIZE_STEP,
+  useFileStore,
+} from '../stores/files'
+import { useLibraryStore } from '../stores/library'
+import { countDescendants, flattenWithoutFacetValues, isFacetTag, useTagStore } from '../stores/tags'
+import { useVisibleTagTree } from '../composables/useVisibleTagTree'
 import TagPanel from './TagPanel.vue'
 import BackgroundTasks from '../components/BackgroundTasks.vue'
 import BrowserContextBar from '../components/BrowserContextBar.vue'
 import SearchBar from '../components/SearchBar.vue'
 import BrowserTabsBar from '../components/BrowserTabsBar.vue'
-import { MAX_TABS } from '../stores/browserTabs'
+import LibrarySidebarPanel from '../components/library/LibrarySidebarPanel.vue'
+import LibraryDialog from '../components/library/LibraryDialog.vue'
+import FacetIcon from '../components/library/FacetIcon.vue'
+import { MAX_TABS, isTabAt, isTagLitInLibrary } from '../stores/browserTabs'
 import { workspacePalette } from '../utils/workspaceColor'
+import { workspacesOfRoots } from '../utils/libraryDisplay'
 const BrowserView = defineAsyncComponent(() => import('./BrowserView.vue'))
 const DetailPanel = defineAsyncComponent(() => import('./DetailPanel.vue'))
 import BatchOperations from '../components/BatchOperations.vue'
@@ -378,15 +472,20 @@ import AppMenuBar from '../components/AppMenuBar.vue'
 import LogViewer from '../components/LogViewer.vue'
 import SettingsDialog from '../components/SettingsDialog.vue'
 import TagTransferDialog from './TagTransferDialog.vue'
-import { defineAsyncComponent, ref, computed, markRaw, onMounted, onUnmounted } from 'vue'
+import { defineAsyncComponent, h, ref, computed, markRaw, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { wsClient } from '../api/websocket'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import type { ScanProgressEvent, ScanCompletedEvent } from '../types'
 import type { TagTreeNode } from '../stores/tags'
 import { isTagDragInProgress } from '../utils/drag'
-import { hasItemDrag, getItemDrag, clearItemDragState } from '../utils/dragItems'
+import { notifyBeforeLayoutShift } from '../utils/layoutFlip'
+import { hasItemDrag, getItemDrag, clearItemDragState, itemDropEffect } from '../utils/dragItems'
+import { NO_COPY_MESSAGE } from '../utils/itemTransfer'
 import { fileApi } from '../api/files'
 import { folderApi } from '../api/folders'
+import { tagApi } from '../api/tags'
+import type { FacetIssues } from '../api/tags'
+import { describeFacetIssues, describeFacetTidy, hasFacetIssues } from '../utils/facetTidy'
 
 const batchOpsRef = ref<InstanceType<typeof BatchOperations> | null>(null)
 const logViewerRef = ref<InstanceType<typeof LogViewer> | null>(null)
@@ -403,26 +502,83 @@ function openTagTransfer(action: 'export' | 'import') {
   showTagTransfer.value = true
 }
 
-function onTagsImported() {
+async function onTagsImported() {
   // 导入完成后，主动让 TagPanel 重新拉取当前工作区的标签
   window.dispatchEvent(new CustomEvent('taghive:tags-imported'))
+
+  // 标签包里可能带着媒体库、浏览维度和片名：库清单重新取一遍，
+  // 等标签树也到位后，再让停在媒体库里的标签页按新数据重载
+  try {
+    await Promise.all([
+      libraryStore.loadLibraries(true),
+      tagStore.ensureLoaded(fileStore.tagRootOf()),
+    ])
+  } catch (error) {
+    console.error('Failed to reload media libraries after import:', error)
+  }
+  fileStore.queueLibraryRefresh()
 }
+
+// 检查、确认、整理是一串异步步骤：进行中再点菜单不重复发起
+let facetTidyRunning = false
+
+/**
+ * 菜单「工具 → 整理浏览维度数据…」：先检查，有历史违规数据时列出数量并确认，再一次性整理。
+ */
+async function runFacetTidy() {
+  if (facetTidyRunning) return
+  facetTidyRunning = true
+  try {
+    let issues: FacetIssues
+    try {
+      issues = await tagApi.facetIssues()
+    } catch (error) {
+      console.error('Failed to check facet data:', error)
+      ElMessage.error('检查浏览维度数据失败，请稍后重试')
+      return
+    }
+    if (!hasFacetIssues(issues)) {
+      ElMessage.success('没有需要整理的数据')
+      return
+    }
+    try {
+      await ElMessageBox.confirm(
+        // 每类一段：这是不可撤销的操作，分段才读得清
+        h('div', null, describeFacetIssues(issues).map((line, index) =>
+          h('p', index ? { style: 'margin-top: 8px' } : null, line))),
+        '整理浏览维度数据',
+        { confirmButtonText: '整理', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+    try {
+      ElMessage.success(describeFacetTidy(await libraryStore.tidyFacets()))
+    } catch (error) {
+      // 不说「数据没有改动」：超时或断网时结果未知；整理可以重复执行，再试一次是安全的
+      console.error('Failed to tidy facet data:', error)
+      ElMessage.error('整理没有完成，请稍后再试一次')
+    }
+  } finally {
+    facetTidyRunning = false
+  }
+}
+
 const appStore = useAppStore()
 const fileStore = useFileStore()
+const libraryStore = useLibraryStore()
 const tagStore = useTagStore()
 
-// 折叠态标签图标按层级 DFS 平铺：父→子→孙，忽略 expandedTagIds（折叠态需要始终展示全部）
-const collapsedTagFlatList = computed<TagTreeNode[]>(() => {
-  const result: TagTreeNode[] = []
-  const walk = (nodes: TagTreeNode[]) => {
-    for (const node of nodes) {
-      result.push(node)
-      if (node.children.length > 0) walk(node.children)
-    }
-  }
-  walk(tagStore.tagTree)
-  return result
-})
+/** 当前标签页是否停在媒体库视角 */
+const inLibrary = computed(() => fileStore.browseMode === 'library')
+
+// 侧栏列的标签树与标签面板共用：工作区视角（含全局视图）不含浏览维度及其取值，
+// 媒体库视角下只有当前库的维度与它们下面的取值
+const { visibleTree } = useVisibleTagTree()
+
+// 折叠态标签图标按层级平铺：父→子→孙，忽略 expandedTagIds（窄列里没法展开）；
+// 工作区视角下没有维度；媒体库视角下只列当前库的维度，维度只列它自己，取值不进窄列
+const collapsedTagFlatList = computed<TagTreeNode[]>(() => flattenWithoutFacetValues(visibleTree.value))
 
 // 全局 dragover 处理：标签拖拽经过中间层时防止显示禁止图标
 function handleLayoutDragOver(event: DragEvent) {
@@ -435,8 +591,15 @@ function handleLayoutDragOver(event: DragEvent) {
 }
 
 const sizeSliderVisible = ref(false)
+
+/** 卡片大小面板两端按钮：每次调整两档滑块步长（16px），越界由 setGridItemSize 夹住 */
+function nudgeGridSize(direction: -1 | 1) {
+  fileStore.setGridItemSize(fileStore.gridItemSize + direction * GRID_SIZE_STEP * 2)
+}
 const toolbarRef = ref<HTMLElement | null>(null)
 const toolbarWidth = ref(800)
+// 工具栏的实际高度（紧凑工具栏会换成两行）：抽屉形态的详情栏从它下方开始，不遮住工具栏右端的详情显隐按钮
+const toolbarHeight = ref(0)
 
 // 工具栏宽度 >= 720px 时显示完整按钮，否则折叠到 more 菜单
 const toolbarWide = computed(() => toolbarWidth.value >= 840)
@@ -444,35 +607,71 @@ const toolbarWide = computed(() => toolbarWidth.value >= 840)
 // 检测是否为移动设备
 const isMobile = ref(false)
 
-// 详情栏是否显示：启用详情、有选择且非移动宽度
-const detailShown = computed(() => !isMobile.value && appStore.detailPanelVisible && fileStore.hasSelection)
+/** 详情栏停靠的最小窗口宽度，与样式里抽屉断点 @media (max-width: 1279px) 保持一致 */
+const DOCK_MIN_WIDTH = 1280
+/** 详情栏停靠进场、退场的时长，与 .detail-slide-* 的 --motion-slow / --motion-base 同步 */
+const DOCK_ENTER_MS = 320
+const DOCK_LEAVE_MS = 220
+
+/** 当前窗口宽度下详情栏是停靠形态（参与布局），而不是浮在中列上方的抽屉 */
+function isDockLayout(): boolean {
+  if (typeof window === 'undefined') return false
+  if (typeof window.matchMedia === 'function') return window.matchMedia(`(min-width: ${DOCK_MIN_WIDTH}px)`).matches
+  return (window.innerWidth ?? 0) >= DOCK_MIN_WIDTH
+}
+
+// 停靠形态的响应式副本：窗口跨过 1280px 时 detailShown 要跟着重算。
+// 初值在 setup 里同步取，首屏就按正确形态渲染，不会先隐藏再滑入
+const dockLayout = ref(isDockLayout())
+
+// 详情栏是否显示：启用详情且非移动宽度。停靠形态常开（没有活动项时显示空状态）；
+// 抽屉形态浮在文件区上方，只在选中了文件（或资源管理器模式下选中了目录卡片）时出现。
+// 目录不算 hasSelection：状态栏、UI-07 批量操作栏仍只看文件选择
+const detailShown = computed(() =>
+  !isMobile.value && appStore.detailPanelVisible && (dockLayout.value || fileStore.hasDetailTarget))
+
+// 停靠形态下详情栏开合会让中列一次性变宽或变窄：在 DOM 更新之前通知文件区记下卡片位置，
+// 新布局渲染后由 BrowserView 做 FLIP（utils/layoutFlip.ts）。
+// 停靠形态下开合只来自详情显隐按钮（含 BrowserView 里两处自动打开）和窗口跨过断点，选择变化不再开合。
+// 用 flush: 'pre' 且必须放在 MainLayout 里：同一组件的 pre watcher 排在它自己的渲染任务之前
+// （调度队列按组件实例 uid 排序，同 uid 时 pre 优先），回调时停靠容器还没插进 DOM，量到的正是用户看到的位置；
+// 放进 BrowserView 就晚了（MainLayout 的 uid 更小，先渲染）。不用 sync：一轮更新里显隐条件可能先后变几次
+// （syncViewport 一次改两个量），sync 会逐次通知，pre 只在一轮更新的最终结果真的变了时回调一次。
+// 抽屉形态浮在中列上方、不改布局，不用通知
+watch(detailShown, shown => {
+  if (!isDockLayout()) return
+  notifyBeforeLayoutShift(shown ? DOCK_ENTER_MS : DOCK_LEAVE_MS)
+})
 
 // 是否正在拖动面板调节条：期间关闭面板宽度过渡，保证宽度紧跟指针
 const resizing = ref(false)
 
-// 计算属性：根据屏幕宽度判断是否为移动设备
-const checkIsMobile = () => {
+/** 按窗口宽度同步移动宽度与详情栏形态 */
+const syncViewport = () => {
   isMobile.value = window.innerWidth < 768
+  dockLayout.value = isDockLayout()
 }
 
 let toolbarObserver: ResizeObserver | null = null
 
 onMounted(() => {
-  checkIsMobile()
-  window.addEventListener('resize', checkIsMobile)
+  syncViewport()
+  window.addEventListener('resize', syncViewport)
 
   // 监听工具栏宽度
   if (toolbarRef.value) {
     toolbarObserver = new ResizeObserver((entries) => {
       toolbarWidth.value = entries[0].contentRect.width
+      toolbarHeight.value = (entries[0].target as HTMLElement).offsetHeight
     })
     toolbarObserver.observe(toolbarRef.value)
     toolbarWidth.value = toolbarRef.value.clientWidth
+    toolbarHeight.value = toolbarRef.value.offsetHeight
   }
 })
 
 onUnmounted(() => {
-  window.removeEventListener('resize', checkIsMobile)
+  window.removeEventListener('resize', syncViewport)
   toolbarObserver?.disconnect()
 })
 
@@ -486,9 +685,20 @@ const sortOptions: Record<string, { field: string; desc: boolean; label: string 
   size_desc: { field: 'size', desc: true, label: '大小降序' },
   duration_asc: { field: 'duration', desc: false, label: '时长升序' },
   duration_desc: { field: 'duration', desc: true, label: '时长降序' },
+  // 只在媒体库里出现：其他模式下按年份排序会退回按名称
+  year_asc: { field: 'year', desc: false, label: '年份升序' },
+  year_desc: { field: 'year', desc: true, label: '年份降序' },
 }
 
+/** 排序菜单里「名称」的叫法：媒体库里按片名排 */
+const nameSortWord = computed(() => (fileStore.browseMode === 'library' ? '片名' : '名称'))
+
 function clearFilters() {
+  // 媒体库里清的是附加条件、搜索词与类型，所在的库、维度、取值不动
+  if (fileStore.browseMode === 'library') {
+    void fileStore.clearLibraryFilters()
+    return
+  }
   fileStore.activeTab.searchText = ''
   fileStore.activeTab.searchType = ''
   tagStore.clearSelection()
@@ -538,8 +748,13 @@ const getSortIcon = () => {
 
 // 获取当前排序标签
 const getSortLabel = () => {
-  const currentField = fileStore.sortBy
+  const inLibrary = fileStore.browseMode === 'library'
+  // 年份只在媒体库里有意义，其他模式下实际按名称排（见 files store 的 plainSortBy）
+  const currentField = !inLibrary && fileStore.sortBy === 'year' ? 'name' : fileStore.sortBy
   const currentDesc = fileStore.sortDesc
+
+  // 媒体库里的「名称」是片名
+  if (currentField === 'name') return `${nameSortWord.value}${currentDesc ? '降序' : '升序'}`
 
   for (const [, option] of Object.entries(sortOptions)) {
     if (option.field === currentField && option.desc === currentDesc) {
@@ -553,13 +768,38 @@ const getSortLabel = () => {
     modified_at: '日期',
     size: '大小',
     duration: '时长',
+    year: '年份',
   }
   const fieldLabel = fieldLabels[currentField] || currentField
   return currentDesc ? `${fieldLabel}降序` : `${fieldLabel}升序`
 }
 
+/** 当前媒体库的范围目录落在哪些工作区里（按侧栏顺序） */
+function libraryWorkspaces(): string[] {
+  const library = fileStore.currentLibrary
+  return library ? workspacesOfRoots(library.roots, appStore.workspaces) : []
+}
+
 // 处理重新扫描
 const handleRescan = () => {
+  if (inLibrary.value) {
+    // 媒体库视角：扫库的范围目录所在的工作区
+    const targets = libraryWorkspaces()
+    if (!targets.length) {
+      // 范围目录在应用里被删光的库：原因不是工作区没添加，而是库已经没有范围
+      ElMessage.warning(
+        fileStore.currentLibrary?.roots.length === 0
+          ? '这个媒体库没有范围目录了，请先重新选择范围'
+          : '这个媒体库的范围不在已添加的工作区里'
+      )
+      return
+    }
+    wsClient.connect()
+    fileStore.startScanning()
+    for (const ws of targets) wsClient.startScan(ws)
+    ElMessage.success(targets.length > 1 ? `开始扫描媒体库所在的 ${targets.length} 个工作区...` : '开始扫描媒体库所在的工作区...')
+    return
+  }
   if (appStore.isGlobalView) {
     // 全局视图：扫描所有工作区
     if (appStore.workspaces.length === 0) {
@@ -620,6 +860,9 @@ function handleMenuCommand(command: string) {
     case 'tools:settings':
       settingsDialogRef.value?.open()
       break
+    case 'tools:tidy-facets':
+      void runFacetTidy()
+      break
     case 'file:export-tags':
       openTagTransfer('export')
       break
@@ -650,7 +893,8 @@ async function handleAddWorkspace() {
   const existingBefore = new Set(appStore.workspaces)
   const selected = await appStore.selectFolder()
   if (selected) {
-    // 与点击已有工作区一致：为新工作区开一个标签页，不动其它标签页
+    // 当前标签页未固定时，监听工作区的 watcher 已把它原地换成新工作区；固定时另开标签页。
+    // 这里再走一遍点击工作区的流程：停在媒体库里的标签页由它带回工作区
     await handleSwitchWorkspace(selected)
     // 仅对“新添加的工作区”自动扫描；已存在的工作区只切换不重复扫描
     if (!existingBefore.has(selected)) {
@@ -667,10 +911,20 @@ async function handleAddWorkspace() {
  *
  * 标签页与工作区解绑后，工作区不再是全局状态，而是标签页的属性；
  * 若已存在该工作区的标签页则直接切过去，避免重复点击堆积标签页。
+ *
+ * 当前标签页停在媒体库里时：点工作区就是离开媒体库，这个标签页原地回到该工作区，
+ * 浏览模式恢复成进入媒体库之前的那一种（与点侧栏的媒体库进来对称）。
+ * 标签页已固定时不原地回去，切到或新建该工作区的标签页（见 fileStore.divertPinnedTab）。
  */
 async function handleSwitchWorkspace(ws: string) {
+  if (inLibrary.value) {
+    await fileStore.leaveLibrary(ws, false)
+    return
+  }
+  // 当前标签页已经在这个工作区：不动（同工作区开了几个标签页时，不跳到最前面那个）
+  if (isTabAt(fileStore.activeTab, { workspace: ws, isGlobalView: false })) return
   const existing = fileStore.tabList.find(
-    t => !t.isGlobalView && t.workspace === ws
+    t => t.browseMode !== 'library' && !t.isGlobalView && t.workspace === ws
   )
   if (existing) {
     await fileStore.switchTab(existing.id)
@@ -694,7 +948,8 @@ async function openWorkspaceTab(ws: string, isGlobalView: boolean) {
     currentFolderPath: isGlobalView ? '' : ws,
   })
   if (!created) {
-    ElMessage.warning(`标签页数量已达上限（${MAX_TABS} 个），请先关闭部分标签页`)
+    // grouping：与标签栏的同文案提示合并成一条（添加工作区撞上限时两处都会提示）
+    ElMessage.warning({ message: `标签页数量已达上限（${MAX_TABS} 个），请先关闭部分标签页`, grouping: true })
   }
 }
 
@@ -719,7 +974,7 @@ function onWorkspaceDragOver(ws: string, event: DragEvent) {
   event.preventDefault()
   dropActiveWs.value = ws
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = event.ctrlKey || event.metaKey ? 'copy' : 'move'
+    event.dataTransfer.dropEffect = itemDropEffect(event)
   }
 }
 
@@ -735,6 +990,10 @@ async function onWorkspaceDrop(ws: string, event: DragEvent) {
   clearItemDragState()
   if (!drag) return
   const copy = event.ctrlKey || event.metaKey
+  if (copy && drag.noCopy) {
+    ElMessage.warning(NO_COPY_MESSAGE)
+    return
+  }
   const targetDir = resolveWsTargetDir(ws)
   try {
     if (drag.kind === 'file' && drag.fileIds?.length) {
@@ -768,10 +1027,18 @@ async function onWorkspaceDrop(ws: string, event: DragEvent) {
   }
 }
 
-// 点击「全部工作区」：同样新建标签页，已有标签页不受影响
+// 点击「全部工作区」：同样新建标签页，已有标签页不受影响；
+// 停在媒体库里时与点工作区一样，当前标签页原地回到全局视图；
+// 标签页已固定时不原地回去，切到或新建全局视图的标签页
 async function handleSetGlobalView() {
   if (appStore.workspaces.length === 0) return
-  const existing = fileStore.tabList.find(t => t.isGlobalView)
+  if (inLibrary.value) {
+    await fileStore.leaveLibrary('', true)
+    return
+  }
+  // 当前标签页已经在全局视图：不动
+  if (isTabAt(fileStore.activeTab, { workspace: '', isGlobalView: true })) return
+  const existing = fileStore.tabList.find(t => t.browseMode !== 'library' && t.isGlobalView)
   if (existing) {
     await fileStore.switchTab(existing.id)
     return
@@ -790,6 +1057,12 @@ async function handleRemoveWorkspace(ws: string) {
 }
 
 function refreshForWorkspace() {
+  // 媒体库与工作区无关：停在媒体库里时按库重载，工作区少了一个，标签树也重取一遍
+  if (inLibrary.value) {
+    void tagStore.loadTags(fileStore.tagRootOf())
+    void fileStore.reloadCurrentView()
+    return
+  }
   const root = appStore.currentWorkspace || undefined
   tagStore.loadTags(root)
   tagStore.clearSelection()
@@ -808,6 +1081,11 @@ function refreshForWorkspace() {
 // 与 refreshForWorkspace 不同：folder/tree 模式下也会真正重载当前目录内容。
 function reloadCurrentFiles() {
   const root = appStore.currentWorkspace || undefined
+  // 媒体库按标签页在库里的位置重载，不是按目录
+  if (fileStore.browseMode === 'library') {
+    void fileStore.reloadCurrentView()
+    return
+  }
   if (fileStore.browseMode !== 'all' && fileStore.currentFolderPath) {
     fileStore.loadFolderContents(fileStore.currentFolderPath)
   } else {
@@ -840,7 +1118,8 @@ onUnmounted(() => {
   wsUnsubscribers.length = 0
 })
 
-// 浏览模式选项：下拉横向图标选择（value 与 store 的 BrowseMode 一致）
+// 浏览模式选项：下拉横向图标选择（value 与 store 的 BrowseMode 一致）。
+// 只有工作区的四种：媒体库不是浏览模式，从侧栏的媒体库列表进入
 const browseModeOptions = [
   { value: 'all', label: '全部文件', icon: markRaw(Menu) },
   { value: 'folder', label: '蜂巢导航', icon: markRaw(Connection) },
@@ -869,8 +1148,68 @@ function handleSelectBrowseMode(mode: typeof browseModeOptions[number]['value'])
   browseModeDropdownRef.value?.handleClose?.()
 }
 
-// 折叠状态下点击标签图标：切换选中并触发搜索
+// 折叠态标签的高亮：媒体库里取自标签页在库里的位置（只作指示），其余模式取自标签面板的多选
+function isCollapsedTagLit(tagId: number): boolean {
+  if (fileStore.browseMode === 'library') return isTagLitInLibrary(fileStore.activeTab.library, tagId)
+  return tagStore.isTagActive(tagId)
+}
+
+/**
+ * 窄列不列取值，这里数维度下面点亮的标签（当前取值与附加条件）。
+ *
+ * 只在媒体库视角下有：工作区视角的窄列里没有浏览维度。
+ *
+ * @param node 窄列里的节点
+ * @returns 维度下面点亮的标签数；不是维度或不在媒体库视角时为 0
+ */
+function collapsedHiddenLit(node: TagTreeNode): number {
+  if (!inLibrary.value || !isFacetTag(node.tag)) return 0
+  const view = fileStore.activeTab.library
+  return countDescendants(node, id => isTagLitInLibrary(view, id))
+}
+
+/**
+ * 窄列图标的悬停提示：维度下面有点亮的标签时带上个数；
+ * 媒体库视角下点维度是展开侧栏去看它的取值，能展开侧栏时写上这一句。
+ *
+ * @param node 窄列里的节点
+ * @returns 提示文字
+ */
+function collapsedTagTitle(node: TagTreeNode): string {
+  const count = collapsedHiddenLit(node)
+  const title = count > 0 ? `${node.tag.name}（里面已选 ${count} 个）` : node.tag.name
+  return inLibrary.value && !isMobile.value && isFacetTag(node.tag)
+    ? `${title}：点击展开侧栏查看取值`
+    : title
+}
+
+/**
+ * 媒体库视角下点窄列里的维度：展开侧栏，并在标签树里展开这个维度、滚到它那一行。
+ *
+ * 不改变文件浏览区（按取值筛选文件在交叉筛选条里进行）。窗口太窄、侧栏展不开时什么都不做。
+ *
+ * @param tagId 点的维度
+ */
+function revealFacetInSidebar(tagId: number) {
+  if (isMobile.value || !isFacetTag(tagStore.tagMap.get(tagId))) return
+  if (appStore.sidebarCollapsed) appStore.toggleSidebar()
+  // 还没有取值的维度没有可展开的，不去改记住的折叠状态
+  if (!tagStore.expandedTagIds.has(tagId) && tagStore.getDescendantIds(tagId).length > 0) {
+    tagStore.toggleExpand(tagId)
+  }
+  void nextTick(() => {
+    document
+      .querySelector(`.tag-panel .tag-list [data-tag-id="${tagId}"]`)
+      ?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+// 折叠状态下点击标签图标：工作区视角切换选中并触发搜索；媒体库视角只把维度在侧栏里展开
 function handleCollapsedTagClick(tagId: number) {
+  if (inLibrary.value) {
+    revealFacetInSidebar(tagId)
+    return
+  }
   const multi = false
   if (tagStore.selectedTagIds.has(tagId) && tagStore.selectedTagIds.size === 1) {
     tagStore.clearSelection()
@@ -911,6 +1250,12 @@ function handleCollapsedTagClick(tagId: number) {
   flex-direction: column;
   gap: 2px;
   flex-shrink: 0;
+}
+
+/* 折叠时立刻退出布局，不等淡出：它下面的媒体库图标和标签图标列排在它之后，
+   淡出期间还占着高度的话，它们会先出现在偏低的位置、再整列向上跳 */
+.sidebar.collapsed .workspace-panel {
+  display: none !important;
 }
 
 .workspace-item {
@@ -1066,12 +1411,12 @@ function handleCollapsedTagClick(tagId: number) {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--glass-border);
+  /* 停靠面板与中列之间只用一条分隔线，不投影：投影会压在工具栏、标签页栏和状态栏上 */
+  border-right: 1px solid var(--color-border);
   background: var(--glass-bg);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  box-shadow: var(--glass-shadow);
   overflow: hidden;
   position: relative;
 }
@@ -1138,8 +1483,19 @@ function handleCollapsedTagClick(tagId: number) {
   pointer-events: none;
 }
 
+/* 标签区：标签面板与折叠标签图标列叠在这一块里，媒体库面板排在它上面 */
+.sidebar-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
 .sidebar-content {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   /* 折叠时内容淡出 */
@@ -1151,10 +1507,10 @@ function handleCollapsedTagClick(tagId: number) {
   pointer-events: none;
 }
 
-/* 折叠标签图标列表 */
+/* 折叠标签图标列表：相对 .sidebar-body 定位，只盖标签区 */
 .sidebar-collapsed-tags {
   position: absolute;
-  top: var(--header-height);
+  top: 0;
   left: 0;
   right: 0;
   bottom: 0;
@@ -1194,6 +1550,11 @@ function handleCollapsedTagClick(tagId: number) {
   opacity: 0.85;
 }
 
+/* 维度不列取值，下面有选中的标签时只留外圈，比选中态轻一级（两者同时成立时让后面的选中态生效） */
+.collapsed-tag-item.has-lit-inside {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tag-color, currentColor) 35%, transparent);
+}
+
 .collapsed-tag-item.selected {
   /* 在已有 2px 边框内侧叠 1px，等效"加粗"，但不改变盒模型 */
   box-shadow:
@@ -1228,12 +1589,22 @@ function handleCollapsedTagClick(tagId: number) {
     flex-direction: row;
     height: 60px;
     width: 100% !important;
+    /* 横条形态只留全局样式里的底边线 */
+    border-right: none;
   }
 
   .sidebar-content {
     flex: 1;
     overflow-x: auto;
     overflow-y: hidden;
+  }
+
+  /* 横条里折叠标签图标横排 */
+  .sidebar-collapsed-tags {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 4px 8px;
   }
 }
 
@@ -1397,26 +1768,127 @@ function handleCollapsedTagClick(tagId: number) {
   transition-duration: 60ms;
 }
 
-/* 卡片大小滑块 */
-.size-slider-panel {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 0;
+/* 卡片大小面板（UI-03-08）：弹层虽 teleport 到 body，面板元素仍来自本模板、带 scoped 属性；
+   el-slider 内部元素需用 :deep */
+.size-slider-btn.active {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  background: var(--color-accent-light);
 }
 
-.size-slider-label {
-  font-size: 12px;
-  color: var(--color-text-secondary);
-  white-space: nowrap;
+.size-slider-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.size-slider-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+}
+
+.size-slider-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-primary);
 }
 
 .size-slider-value {
+  margin-left: auto;
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--color-text-secondary);
   white-space: nowrap;
-  min-width: 36px;
-  text-align: right;
+}
+
+.size-slider-value small {
+  margin-left: 2px;
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+
+.size-slider-track {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.size-slider-track :deep(.el-slider) {
+  flex: 1;
+  min-width: 0;
+  --el-slider-main-bg-color: var(--color-accent);
+  --el-slider-runway-bg-color: var(--color-bg-tertiary);
+  --el-slider-height: 4px;
+  --el-slider-button-size: 14px;
+  --el-slider-button-wrapper-size: 28px;
+  --el-slider-button-wrapper-offset: -12px;
+}
+
+.size-slider-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard);
+}
+
+.size-slider-icon-btn:hover:not(:disabled) {
+  color: var(--color-accent);
+  background: var(--color-accent-light);
+}
+
+.size-slider-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.size-presets {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-tertiary);
+}
+
+.size-preset {
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard);
+}
+
+.size-preset:hover {
+  color: var(--color-text-primary);
+  background: var(--color-bg-hover);
+}
+
+.size-preset.active {
+  background: var(--color-bg-primary);
+  color: var(--color-accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.size-preset:focus-visible,
+.size-slider-icon-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
 }
 
 /* ===== 内容区 ===== */
@@ -1527,7 +1999,8 @@ function handleCollapsedTagClick(tagId: number) {
  * - 退场：容器脱离布局浮在右缘，中列一次性展开，面板在其上方滑出。
  * 不能让中列宽度随动画逐帧变化：文件网格按列数定宽并整行居中，
  * 连续变宽会让网格每帧重新居中（左右漂移），换列的那一帧整行宽度突变（瞬移）。
- * 仅剩的那一次换列由 BrowserView 的文件区淡入盖住。 */
+ * 那一次换列由 BrowserView 用 FLIP 把卡片从原位置平滑移到新位置（utils/layoutFlip.ts，
+ * 开合前由上面脚本里 detailShown 的同步 watch 通知）。 */
 .detail-slide-enter-active {
   transition: transform var(--motion-slow) var(--ease-out), opacity var(--motion-base) var(--ease-out);
 }
@@ -1545,9 +2018,12 @@ function handleCollapsedTagClick(tagId: number) {
   opacity: 0;
 }
 
-/* 抽屉形态：始终浮在中列之上，不参与布局 */
+/* 抽屉形态：始终浮在中列之上，不参与布局。从工具栏下方开始（--toolbar-height 由工具栏的
+ * ResizeObserver 实时更新，紧凑工具栏换成两行时跟着变），露出工具栏右端的详情显隐按钮与更多菜单；
+ * 栏内没有关闭按钮，抽屉形态下收起靠这个按钮，或 Esc（焦点在文件区或详情栏里）、点文件区空白处清空选择。
+ * 这条规则排在 .detail-slide-leave-active { top: 0 } 之后、同为单类选择器，抽屉形态下以它为准 */
 @media (max-width: 1279px) {
-  .detail-dock { position: absolute; right: 0; top: 0; bottom: 0; z-index: 30; width: min(380px, 80vw); box-shadow: var(--shadow-xl); }
+  .detail-dock { position: absolute; right: 0; top: var(--toolbar-height, 0px); bottom: 0; z-index: 30; width: min(380px, 80vw); box-shadow: var(--shadow-xl); }
   .detail-slide-enter-from,
   .detail-slide-leave-to {
     /* 多移出 24px，让投影一并离开视口 */
@@ -1560,8 +2036,12 @@ function handleCollapsedTagClick(tagId: number) {
 @media (max-width: 1279px) { .detail-resizer { display: none; } }
 </style>
 
-<!-- 浏览模式下拉：teleport 到 body，需非 scoped 全局样式 -->
+<!-- 浏览模式下拉、卡片大小面板：teleport 到 body，需非 scoped 全局样式 -->
 <style>
+.size-slider-popover.el-popover.el-popper {
+  padding: 12px 14px 14px;
+}
+
 .browse-mode-dropdown .el-dropdown-menu {
   padding: 6px !important;
 }

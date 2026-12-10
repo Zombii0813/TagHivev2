@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Float, ForeignKey, Index, Integer, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, Text, UniqueConstraint, text
 from sqlalchemy.orm import relationship
 
 from .session import Base
@@ -50,9 +50,17 @@ class File(Base):
 class Tag(Base):
     """标签模型 - 存储标签信息
 
-    标签按工作目录隔离，不同工作目录可以有相同名称的标签。
-    workspace 字段存储创建该标签时的工作目录路径。
+    标签按工作目录隔离，同一父标签下名称唯一：唯一范围是
+    (workspace, parent_id, name)，不同父标签下可以同名（例如「导演 › 周星驰」
+    与「演员 › 周星驰」）。唯一性由应用层校验，不建唯一索引。
+    workspace 字段存储创建该标签时的工作目录路径，null 表示全局标签；
+    子标签与父标签同属一个作用域。
     parent_id 字段支持标签层级（父子嵌套），null 表示顶级标签。
+    facet_kind 非空的顶级标签是媒体库的「浏览维度」，它的直接子标签是「取值」。
+    媒体库不属于任何工作区，所以维度与取值都是全局标签；维度本身不能加给文件，
+    维度下只有一层取值（取值下面不能再有子标签）。这两条由应用层校验。
+    facet_multi 与 facet_kind 相互独立：facet_kind 管浏览外观（头像墙或封面拼图墙），
+    facet_multi 管文件关联的规则（一个文件在该维度下能否同时带多个取值）。
     """
 
     __tablename__ = "tags"
@@ -64,6 +72,12 @@ class Tag(Base):
     description = Column(Text, nullable=True)
     workspace = Column(Text, nullable=True)  # 工作目录路径，null 表示全局标签
     parent_id = Column(Integer, ForeignKey("tags.id", ondelete="SET NULL"), nullable=True)  # 父标签ID
+    # 浏览维度类型：person（人物，头像墙）/ category（分类，封面拼图墙）；空表示普通标签
+    facet_kind = Column(Text, nullable=True)
+    # 维度的取值能否交叉：True 时一个文件可同时带同一维度下的多个取值（如演员）；
+    # False 时一个文件在该维度下只有一个取值，新加的取值替换原有的。只对维度有意义，普通标签保持 True
+    facet_multi = Column(Boolean, nullable=False, default=True, server_default=text("1"))
+    cover_path = Column(Text, nullable=True)  # 人物头像或分类封面的图片路径（POSIX 形式）
     created_at = Column(DateTime, default=datetime.utcnow)
 
     files = relationship("File", secondary="file_tags", back_populates="tags")
@@ -81,12 +95,13 @@ class Tag(Base):
     )
 
     # 数据库索引优化 - 提升标签查询性能
-    # 使用联合唯一约束：同一工作目录下标签名称唯一
     __table_args__ = (
         Index("idx_tags_name", "name"),  # 按标签名称搜索
         Index("idx_tags_workspace", "workspace"),  # 按工作目录筛选
         Index("idx_tags_name_workspace", "name", "workspace"),  # 联合查询
         Index("idx_tags_parent_id", "parent_id"),  # 按父标签查询子标签
+        # 同级查重：按 (工作区, 父标签, 名称) 定位。普通索引，不是唯一索引
+        Index("idx_tags_sibling_name", "workspace", "parent_id", "name"),
     )
 
 
@@ -104,6 +119,8 @@ class FileTag(Base):
         Index("idx_file_tags_file_id", "file_id"),
         # 复合索引 - 同时按文件和标签查询时性能最优
         Index("idx_file_tags_file_tag", "file_id", "tag_id"),
+        # 覆盖索引 - 按标签取文件 ID 时不回表（媒体库分面计数、交叉筛选；schema v4）
+        Index("idx_file_tags_tag_file", "tag_id", "file_id"),
     )
 
 
@@ -124,6 +141,105 @@ class FolderCover(Base):
 
     __table_args__ = (
         Index("idx_folder_covers_workspace", "workspace"),  # 按工作区筛选/清理
+    )
+
+
+class MediaLibrary(Base):
+    """媒体库模型 - 标签的一种浏览视图
+
+    一个媒体库 = 一组范围目录（可以分属不同的工作区）+ 一组有序的浏览维度
+    + 卡片样式 + 收录的文件类型。媒体库不属于任何工作区，名称全局唯一。
+    它不保存任何「文件属于哪个人物或分类」的数据，那些关联只在 file_tags 里。
+    """
+
+    __tablename__ = "media_libraries"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(Text, nullable=False)
+    card_style = Column(Text, nullable=False, default="poster")  # 封面比例：poster 2:3、frame 16:9、portrait 3:4、landscape 4:3、square 1:1
+    media_types = Column(Text, nullable=False, default="video")  # 收录的文件类型，逗号分隔
+    icon = Column(Text, nullable=True)
+    position = Column(Integer, nullable=False, default=0)  # 侧栏中的排列顺序（全局）
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("idx_media_libraries_position", "position"),  # 按侧栏顺序列出
+    )
+
+
+class MediaLibraryRoot(Base):
+    """媒体库的范围目录 - 一个库可以有多个，可以分属不同的工作区
+
+    范围是这些目录（含子目录）的并集；媒体库被删除时随外键级联删除。
+    """
+
+    __tablename__ = "media_library_roots"
+
+    library_id = Column(Integer, ForeignKey("media_libraries.id", ondelete="CASCADE"), primary_key=True)
+    path = Column(Text, primary_key=True)  # 目录路径（POSIX 形式）：工作区根或其下的目录
+    position = Column(Integer, nullable=False, default=0)  # 在设置弹窗里的先后
+
+
+class MediaLibraryFacet(Base):
+    """媒体库使用的浏览维度 - 媒体库与维度标签的有序关联
+
+    维度标签或媒体库被删除时，对应的行随外键级联删除。
+    """
+
+    __tablename__ = "media_library_facets"
+
+    library_id = Column(Integer, ForeignKey("media_libraries.id", ondelete="CASCADE"), primary_key=True)
+    tag_id = Column(Integer, ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True)
+    position = Column(Integer, nullable=False, default=0)  # 维度在维度条上的顺序
+
+    __table_args__ = (
+        Index("idx_media_library_facets_tag", "tag_id"),  # 按维度标签反查使用它的媒体库
+    )
+
+
+class MediaMeta(Base):
+    """媒体信息模型 - 可选的片名、年份、封面与封面来源，一个文件最多一行
+
+    四项都为空时不保留该行；文件被删除时随外键级联删除。
+    cover_path 与 cover_mode 互斥，由 Repo.set_media_meta 保证。
+    """
+
+    __tablename__ = "media_meta"
+
+    file_id = Column(Integer, ForeignKey("files.id", ondelete="CASCADE"), primary_key=True)
+    title = Column(Text, nullable=True)
+    year = Column(Integer, nullable=True)
+    cover_path = Column(Text, nullable=True)  # 手动指定的封面图片路径（POSIX 形式）
+    # 封面来源：None 为默认（手动 cover_path，否则同目录同名图片或目录封面图）；
+    # 'thumbnail' 为固定使用文件自身缩略图（视频截图），此时不再自动查找图片，只允许视频
+    cover_mode = Column(Text, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        Index("idx_media_meta_title", "title"),  # 按片名搜索与排序
+        Index("idx_media_meta_year", "year"),  # 按年份排序
+    )
+
+
+class MediaStill(Base):
+    """媒体截图模型 - 一个文件可挂多张截图，按 position 排序
+
+    图片存于应用数据目录 stills/，按内容哈希命名；不同文件可以共用同一张图。
+    文件被删除时随外键级联删除，图片本身由引用计数回收与启动清扫处理。
+    """
+
+    __tablename__ = "media_stills"
+
+    id = Column(Integer, primary_key=True)
+    file_id = Column(Integer, ForeignKey("files.id", ondelete="CASCADE"), nullable=False)
+    path = Column(Text, nullable=False)  # 图片在数据目录 stills/ 里的路径（POSIX 形式）
+    position = Column(Integer, nullable=False, default=0)  # 在截图行里的先后
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("file_id", "path", name="uq_media_stills_file_path"),  # 同一文件同一张图只登记一次
+        Index("idx_media_stills_file_position", "file_id", "position"),  # 按文件取截图并排序
+        Index("idx_media_stills_path", "path"),  # 回收时按路径数引用
     )
 
 

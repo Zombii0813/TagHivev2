@@ -45,8 +45,9 @@ import { apiClient } from '../api/client'
 import { wsClient } from '../api/websocket'
 import { useFileStore } from '../stores/files'
 import { useAppStore } from '../stores/app'
+import { useTagStore } from '../stores/tags'
 
-const store = useFileStore(), app = useAppStore()
+const store = useFileStore(), app = useAppStore(), tagStore = useTagStore()
 const coverage = ref({ total: 0, probed: 0, known: 0 })
 const coverageLoaded = ref(false)
 const job = ref({ running: false, processed: 0, total: 0, failed: 0 })
@@ -63,9 +64,14 @@ const summary = computed(() => {
 })
 const scope = computed(() => {
   const tab = store.activeTab
+  // 媒体库视角：范围就是库的查询（库的范围目录、收录类型与当前条件），不是某个目录；
+  // 库还没就绪时为 null，不读覆盖率、不能补探测，免得拿空条件作用到全部文件
+  if (tab.browseMode === 'library') return store.libraryScopeOf(tab)
   const folder = tab.browseMode !== 'all' && !!tab.currentFolderPath
-  const filtered = !!(tab.searchText || tab.searchType || tab.searchQuery.tags?.length)
-  return { ...tab.searchQuery, root: folder ? tab.currentFolderPath : tab.isGlobalView ? undefined : tab.workspace,
+  // 工作区视角与文件查询一致，不按属于媒体库的标签（以前留在条件里的维度取值）过滤
+  const tags = tab.searchQuery.tags?.length ? tagStore.withoutLibraryTags(tab.searchQuery.tags) : tab.searchQuery.tags
+  const filtered = !!(tab.searchText || tab.searchType || tags?.length)
+  return { ...tab.searchQuery, tags, root: folder ? tab.currentFolderPath : tab.isGlobalView ? undefined : tab.workspace,
     roots: tab.isGlobalView ? [...app.workspaces] : undefined, text: tab.searchText || undefined,
     types: tab.searchType ? [tab.searchType] : undefined,
     direct_root: folder && !filtered ? tab.currentFolderPath : undefined }
@@ -75,7 +81,7 @@ async function refresh() {
   clearTimeout(timer)
   try {
     const [value, status] = await Promise.all([
-      showDuration.value ? apiClient.post<typeof coverage.value>('/api/media/coverage', scope.value, { retryOnNetworkError: true }) : Promise.resolve(null),
+      showDuration.value && scope.value ? apiClient.post<typeof coverage.value>('/api/media/coverage', scope.value, { retryOnNetworkError: true }) : Promise.resolve(null),
       apiClient.get<typeof job.value>('/api/media/probe'),
     ])
     if (disposed || request !== version) return
@@ -87,6 +93,7 @@ async function refresh() {
   finally { if (!disposed && request === version && showDuration.value) timer = setTimeout(refresh, 2500) }
 }
 async function start() {
+  if (!scope.value) return
   busy.value = true
   const targets = { ...scope.value }
   try { job.value = await apiClient.post('/api/media/probe', targets); await refresh() }

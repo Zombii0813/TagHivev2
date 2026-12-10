@@ -51,6 +51,7 @@ import {
   QuestionFilled,
   InfoFilled,
   SwitchButton,
+  Brush,
 } from '@element-plus/icons-vue'
 
 interface MenuItem {
@@ -99,6 +100,7 @@ const menus = computed<MenuGroup[]>(() => [
     items: [
       { label: '查看日志…', command: 'tools:view-logs', icon: Document },
       { label: '打开数据目录', command: 'tools:open-data-dir', icon: FolderAdd, disabled: true },
+      { label: '整理浏览维度数据…', command: 'tools:tidy-facets', icon: Brush },
       { divided: true, label: '系统' },
       { label: '设置', command: 'tools:settings', icon: Setting },
     ],

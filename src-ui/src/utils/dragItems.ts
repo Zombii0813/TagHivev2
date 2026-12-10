@@ -12,6 +12,7 @@ export interface ItemDragState {
   folderPath?: string    // kind === 'folder' 时有效
   sourceWs?: string      // 来源工作区根路径（文件夹拖拽时用于跨工作区判定）
   label?: string         // 拖影显示文案
+  noCopy?: boolean       // 不能复制（从媒体库视角拖出的文件），按住 Ctrl 时落点拒收
 }
 
 // 模块级全局状态：drop 事件中 dataTransfer 可能取不到自定义数据，用此兜底
@@ -28,6 +29,19 @@ export function getItemDrag(): ItemDragState | null {
 export function hasItemDrag(event: DragEvent): boolean {
   const types = event.dataTransfer?.types
   return !!types && Array.from(types).includes(ITEM_DRAG_MIME)
+}
+
+/**
+ * 拖拽项经过落点时的拖放效果：按住 Ctrl（macOS 为 Command）复制，否则移动。
+ *
+ * 不能复制的拖拽项（noCopy）按住 Ctrl 时为 none：光标是禁止图标，松手不执行。
+ *
+ * @param event dragenter / dragover 事件
+ * @returns 应写进 dataTransfer.dropEffect 的值
+ */
+export function itemDropEffect(event: DragEvent): 'copy' | 'move' | 'none' {
+  if (!(event.ctrlKey || event.metaKey)) return 'move'
+  return _itemDrag?.noCopy ? 'none' : 'copy'
 }
 
 export function setItemDragData(event: DragEvent, state: ItemDragState) {

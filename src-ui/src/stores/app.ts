@@ -25,9 +25,10 @@ export const useAppStore = defineStore('app', () => {
   const detailPanelVisible = ref(localStorage.getItem('taghive:detail-visible') === 'true')
   const sidebarWidth = ref(readNumber('taghive:sidebar-width', 240, 200, 360))
   const detailWidth = ref(readNumber('taghive:detail-width', 320, 280, 480))
-  const compactDensity = ref(localStorage.getItem('taghive:compact') === 'true')
-  watch([sidebarCollapsed, detailPanelVisible, sidebarWidth, detailWidth, compactDensity], values => {
-    const keys = ['sidebar-collapsed', 'detail-visible', 'sidebar-width', 'detail-width', 'compact']
+  // 紧凑密度改为常驻，清掉旧的开关偏好（含关掉过的用户）
+  localStorage.removeItem('taghive:compact')
+  watch([sidebarCollapsed, detailPanelVisible, sidebarWidth, detailWidth], values => {
+    const keys = ['sidebar-collapsed', 'detail-visible', 'sidebar-width', 'detail-width']
     values.forEach((v, index) => localStorage.setItem('taghive:' + keys[index], String(v)))
   })
   const isLoading = ref(false)
@@ -230,7 +231,6 @@ export const useAppStore = defineStore('app', () => {
     sidebarCollapsed,
     sidebarWidth,
     detailWidth,
-    compactDensity,
     detailPanelVisible,
     isLoading,
     workspaces,

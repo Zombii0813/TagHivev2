@@ -92,6 +92,11 @@ class WebSocketClient {
     this.socket.on('folder_tree_changed', (data: { workspace: string }) => {
       this.emit('folder_tree_changed', data)
     })
+
+    // 媒体库的范围目录随目录的移动、删除被后端改写
+    this.socket.on('libraries_changed', (data: { library_ids: number[] }) => {
+      this.emit('libraries_changed', data)
+    })
   }
 
   disconnect(): void {

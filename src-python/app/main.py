@@ -48,6 +48,37 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _sweep_unused_uploads() -> int:
+    """在独立的数据库会话里清扫一次无人引用的上传图（封面与截图）。
+
+    Returns:
+        删除的文件数
+    """
+    from app.db import get_session
+    from app.services.cover_store import sweep_unused_uploads
+
+    session = get_session()
+    try:
+        return sweep_unused_uploads(session)
+    finally:
+        session.close()
+
+
+async def _sweep_uploads_in_background() -> None:
+    """启动后在线程池里清扫上传图，失败只记日志。
+
+    只读数据库、删少量文件，进程被 taskkill/SIGTERM 强杀时随之结束，不需要善后。
+    """
+    try:
+        removed = await asyncio.to_thread(_sweep_unused_uploads)
+        if removed:
+            logger.info("Removed %d unused uploaded images", removed)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Failed to sweep unused uploaded images")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
@@ -67,12 +98,18 @@ async def lifespan(app: FastAPI):
     async_thumb.register_on_complete(schedule_thumbnail_broadcast)
     app.state.async_thumb = async_thumb
 
+    # 后台清扫上传图：文件被删除后级联掉的封面、截图引用会留下孤儿图
+    app.state.upload_sweep = asyncio.create_task(_sweep_uploads_in_background())
+
     logger.info("TagHive Sidecar started successfully")
     yield
 
     from app.api.websocket import active_watches, _scan_jobs
     from app.api.media import cancel_probe
     cancel_probe()
+    upload_sweep = getattr(app.state, "upload_sweep", None)
+    if upload_sweep is not None and not upload_sweep.done():
+        upload_sweep.cancel()
     for job in list(_scan_jobs.values()):
         job["cancel"].set()
     for service in list(active_watches.values()):

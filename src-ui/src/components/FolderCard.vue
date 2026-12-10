@@ -1,10 +1,13 @@
 <template>
+  <!-- 外观与 UI-08-03 文件卡片统一（共用样式见 styles/cards.css 的 .th-card）：卡片透明，
+       圆角与阴影画在封面上，悬停时封面上浮，选中时整卡浅色底。单击选中（详情栏显示目录），双击进入 -->
   <div
     class="folder-card"
-    :class="{ 'drop-active': isDropActive }"
+    :class="['th-card', { 'drop-active': isDropActive, selected, active: selected }]"
     :title="dir.name"
     :style="cardStyle"
     draggable="true"
+    @click="emit('select', dir, $event)"
     @dblclick="emit('open', dir)"
     @contextmenu.prevent="emit('contextmenu', dir, $event)"
     @dragstart="handleDragStart"
@@ -14,65 +17,48 @@
     @dragleave="handleDragLeave"
     @drop="handleDrop"
   >
-    <div class="cover" :style="coverStyle">
-      <!-- 自定义封面：单张铺满，优先于九宫格 -->
-      <div v-if="dir.cover_path" class="cover-custom">
-        <img
-          :src="customCoverUrl"
-          loading="lazy"
-          draggable="false"
-          @error="onImgError"
-        />
-      </div>
-      <!-- 自动九宫格：2x2 拼图（不足则用占位铺满） -->
-      <div v-else-if="coverIds.length" class="cover-grid" :class="`cover-grid--${coverIds.length}`">
-        <div v-for="fid in coverIds" :key="fid" class="cover-cell">
-          <img
-            :src="thumbUrl(fid)"
-            loading="lazy"
-            draggable="false"
-            @error="onImgError"
-          />
-        </div>
-      </div>
-      <!-- 空目录 / 无媒体：文件夹图标 -->
-      <el-icon v-else :size="52" class="cover-empty">
-        <Folder />
-      </el-icon>
+    <div class="cover">
+      <!-- 自定义封面 / 2x2 拼图 / 文件夹图标；缩略图生成好之后自动换上，不必进出目录刷新 -->
+      <FolderCover :dir="dir" :cell-size="GRID_COVER_SIZE" :icon-size="52" />
 
-      <!-- 文件夹角标 -->
+      <!-- 文件夹角标，区分于文件卡片 -->
       <div class="folder-badge">
         <el-icon :size="14"><FolderOpened /></el-icon>
       </div>
     </div>
 
-    <div class="info">
-      <div class="name" :title="dir.name">{{ dir.name }}</div>
-      <div class="meta">
-        <span class="count">{{ dir.file_count }} 项</span>
-      </div>
+    <div class="card-title">{{ dir.name }}</div>
+    <div class="card-meta">
+      <span class="count">{{ dir.file_count }} 项</span>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Folder, FolderOpened } from '@element-plus/icons-vue'
-import { thumbnailApi } from '../api/thumbnails'
+import { FolderOpened } from '@element-plus/icons-vue'
+import FolderCover from './FolderCover.vue'
 import type { ChildDir } from '../types'
+import { CARD_GAP, CARD_PADDING, GRID_COVER_SIZE } from '../utils/cardLayout'
 import {
   setItemDragData,
   clearItemDragState,
   hasItemDrag,
   getItemDrag,
+  itemDropEffect,
 } from '../utils/dragItems'
 
 const props = defineProps<{
   dir: ChildDir
+  /** 卡片宽度（像素），即卡片大小滑块的值；高度与文件卡片相同（utils/cardLayout.ts 的 fileCardHeight） */
   size?: number
+  /** 是否为选中的目录（详情栏正在显示它） */
+  selected?: boolean
 }>()
 
 const emit = defineEmits<{
+  // 单击：选中目录（BrowserView 延迟处理，双击进入时取消）
+  select: [dir: ChildDir, evt: MouseEvent]
   // 双击进入目录
   open: [dir: ChildDir]
   contextmenu: [dir: ChildDir, evt: MouseEvent]
@@ -110,7 +96,7 @@ function handleDragOver(event: DragEvent) {
   event.stopPropagation()
   isDropActive.value = true
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = event.ctrlKey || event.metaKey ? 'copy' : 'move'
+    event.dataTransfer.dropEffect = itemDropEffect(event)
   }
 }
 
@@ -130,144 +116,32 @@ function handleDrop(event: DragEvent) {
   emit('item-drop', { targetPath: props.dir.path, copy: event.ctrlKey || event.metaKey })
 }
 
-// 最多取 4 张拼 2x2 封面
-const coverIds = computed(() => props.dir.cover_file_ids.slice(0, 4))
-
-// 自定义封面 URL（按路径出图）
-const customCoverUrl = computed(() =>
-  props.dir.cover_path ? thumbnailApi.getThumbnailUrlByPath(props.dir.cover_path, 'medium') : ''
-)
-
-function thumbUrl(fileId: number): string {
-  return thumbnailApi.getThumbnailUrl(fileId, 'small')
-}
-
-// 缩略图加载失败时隐藏该格，避免破图占位
-function onImgError(e: Event) {
-  const el = e.target as HTMLImageElement
-  el.style.visibility = 'hidden'
-}
-
-const cardStyle = computed(() => {
-  if (props.size) {
-    return { width: `${props.size}px`, maxWidth: `${props.size}px` }
-  }
-  return {}
-})
-
-const coverStyle = computed(() => {
-  if (props.size) {
-    const inner = props.size - 20
-    return { width: `${inner}px`, height: `${inner}px` }
-  }
-  return {}
-})
+// 卡片样式：宽度跟着卡片大小滑块；内边距与间隔与文件卡片同一来源，两种卡片同屏时高度一致
+const cardStyle = computed(() => ({
+  ...(props.size ? { width: `${props.size}px`, maxWidth: `${props.size}px` } : {}),
+  padding: `${CARD_PADDING}px`,
+  gap: `${CARD_GAP}px`,
+}))
 </script>
 
 <style scoped>
+/* 通用外观（透明卡片、封面圆角与阴影、悬停上浮、选中底色）见 styles/cards.css，
+   这里只留目录卡片自己的排版 */
 .folder-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
   width: 100%;
-  padding: 10px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--glass-border);
-  background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  cursor: pointer;
-  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  box-sizing: border-box;
-  box-shadow: var(--shadow-sm);
 }
 
-.folder-card:hover {
-  transform: translateY(-4px) scale(1.02);
-  border-color: var(--color-accent);
-  box-shadow: var(--shadow-xl), var(--shadow-glow);
+/* 方形封面框：与文件卡片同样大小（边长 = 卡片宽 - 边框 2 - 内边距 * 2） */
+.cover {
+  width: 100%;
+  aspect-ratio: 1;
 }
 
-/* 拖拽悬停：作为放置目标时的高亮 */
+/* 拖拽悬停：作为放置目标时虚线描边加浅色底 */
 .folder-card.drop-active {
   border-color: var(--color-accent);
   border-style: dashed;
-  box-shadow: var(--shadow-xl), var(--shadow-glow);
-}
-
-.cover {
-  position: relative;
-  aspect-ratio: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  align-self: center;
-  background: var(--color-bg-secondary);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-/* 自定义封面：单张铺满 */
-.cover-custom {
-  width: 100%;
-  height: 100%;
-}
-
-.cover-custom img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.folder-card:hover .cover-custom img {
-  transform: scale(1.05);
-  transition: transform 0.3s ease;
-}
-
-/* 2x2 九宫格封面 */
-.cover-grid {
-  width: 100%;
-  height: 100%;
-  display: grid;
-  gap: 2px;
-  grid-template-columns: 1fr 1fr;
-  grid-template-rows: 1fr 1fr;
-  background: var(--color-bg-tertiary);
-}
-
-/* 单张封面铺满，两张横向平分，三张时第一张跨整行 */
-.cover-grid--1 {
-  grid-template-columns: 1fr;
-  grid-template-rows: 1fr;
-}
-.cover-grid--2 {
-  grid-template-rows: 1fr;
-}
-.cover-grid--3 .cover-cell:first-child {
-  grid-column: span 2;
-}
-
-.cover-cell {
-  overflow: hidden;
-  background: var(--color-bg-secondary);
-}
-
-.cover-cell img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.folder-card:hover .cover-cell img {
-  transform: scale(1.05);
-  transition: transform 0.3s ease;
-}
-
-.cover-empty {
-  color: var(--color-text-tertiary);
+  background: var(--color-accent-light);
 }
 
 /* 左上角文件夹角标，区分于文件卡片 */
@@ -275,6 +149,7 @@ const coverStyle = computed(() => {
   position: absolute;
   top: 6px;
   left: 6px;
+  z-index: 1;
   width: 24px;
   height: 24px;
   border-radius: var(--radius-sm);
@@ -285,30 +160,12 @@ const coverStyle = computed(() => {
   background: rgba(99, 102, 241, 0.85);
   box-shadow: var(--shadow-sm);
   backdrop-filter: blur(4px);
+  pointer-events: none;
 }
 
-.info {
-  margin-top: 10px;
-  min-height: 40px;
-}
-
-.name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* 目录名一行，超出省略 */
+.card-title {
   white-space: nowrap;
-  letter-spacing: -0.2px;
-}
-
-.meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--color-text-tertiary);
-  font-weight: 500;
+  text-overflow: ellipsis;
 }
 </style>

@@ -1,5 +1,5 @@
 import { apiClient, DELETE_TIMEOUT_MS } from './client'
-import type { FolderTree, FolderContents, CreateFolderResult, FileBatchResult } from '../types'
+import type { FolderTree, FolderContents, FolderInfo, CreateFolderResult, FileBatchResult } from '../types'
 
 export const folderApi = {
   // 获取文件夹树结构
@@ -30,9 +30,15 @@ export const folderApi = {
     return apiClient.get<FolderContents>(`/api/folders/contents?${params.toString()}`)
   },
 
-  // 设置目录自定义封面（explorer 模式）
-  async setCover(folderPath: string, coverPath: string, workspace?: string): Promise<void> {
-    return apiClient.post('/api/folders/cover', {
+  // 目录详情（资源管理器模式下详情栏显示目录时用）：子目录数、文件数、含子目录的文件数与大小、修改时间
+  async getInfo(path: string): Promise<FolderInfo> {
+    const params = new URLSearchParams({ path })
+    return apiClient.get<FolderInfo>(`/api/folders/info?${params.toString()}`)
+  },
+
+  // 设置目录自定义封面（explorer 模式）；返回后端规范化后的 POSIX 路径，调用方就地改写目录卡片
+  async setCover(folderPath: string, coverPath: string, workspace?: string): Promise<{ folder_path: string; cover_path: string }> {
+    return apiClient.post<{ folder_path: string; cover_path: string }>('/api/folders/cover', {
       folder_path: folderPath,
       cover_path: coverPath,
       workspace: workspace ?? null,

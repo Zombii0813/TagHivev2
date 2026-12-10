@@ -34,6 +34,7 @@ async def authorize_request(request: Request, call_next):
     authorization = request.headers.get("authorization", "")
     token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else None
     path = request.url.path
+    # 文件预览、转码与截图原图（/api/files/{id}/stills/{sid}/preview）都以 /preview 或 /transcode 结尾
     media = path.startswith("/api/thumbnails/") or (path.startswith("/api/files/") and path.endswith(("/preview", "/transcode")))
     if request.method == "GET" and media:
         token = token or request.query_params.get("session")

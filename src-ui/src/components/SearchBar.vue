@@ -2,7 +2,7 @@
   <div class="search-bar">
     <el-input
       v-model="searchText"
-      aria-label="搜索文件名"
+      :aria-label="inLibrary ? '搜索片名或文件名' : '搜索文件名'"
       :placeholder="searchPlaceholder"
       clearable
       @input="handleInput"
@@ -13,7 +13,8 @@
       </template>
     </el-input>
 
-    <el-dropdown @command="handleTypeFilter">
+    <!-- 媒体库只收录一种类型时，类型下拉里只有「全部」与它，两者等价，不显示 -->
+    <el-dropdown v-if="typeOptions.length > 1" @command="handleTypeFilter">
       <el-button :type="selectedType ? 'primary' : 'default'" :plain="!!selectedType">
         {{ typeLabels[selectedType] || '类型' }}
         <el-icon class="el-icon--right"><ArrowDown /></el-icon>
@@ -21,10 +22,7 @@
       <template #dropdown>
         <el-dropdown-menu>
           <el-dropdown-item command="">全部</el-dropdown-item>
-          <el-dropdown-item command="image">图片</el-dropdown-item>
-          <el-dropdown-item command="video">视频</el-dropdown-item>
-          <el-dropdown-item command="doc">文档</el-dropdown-item>
-          <el-dropdown-item command="audio">音频</el-dropdown-item>
+          <el-dropdown-item v-for="type in typeOptions" :key="type" :command="type">{{ typeLabels[type] }}</el-dropdown-item>
         </el-dropdown-menu>
       </template>
     </el-dropdown>
@@ -50,9 +48,24 @@ const selectedType = computed<string>({
 })
 
 const typeLabels: Record<string, string> = { image: '图片', video: '视频', doc: '文档', audio: '音频' }
-const searchPlaceholder = computed(() => fileStore.activeTab.isGlobalView
-  ? '搜索已添加的工作区…'
-  : fileStore.activeTab.browseMode === 'all' ? '搜索当前工作区…' : '搜索当前目录及子目录…')
+const ALL_TYPES = ['image', 'video', 'doc', 'audio']
+
+/** 当前标签页是否停在某个媒体库里 */
+const inLibrary = computed(() => fileStore.browseMode === 'library' && !!fileStore.currentLibrary)
+
+// 媒体库只收录它设定的那几种类型，类型菜单也只列这几种
+const typeOptions = computed(() => {
+  const library = inLibrary.value ? fileStore.currentLibrary : undefined
+  return library ? ALL_TYPES.filter(type => library.media_types.includes(type)) : ALL_TYPES
+})
+
+const searchPlaceholder = computed(() => {
+  const tab = fileStore.activeTab
+  if (tab.isGlobalView) return '搜索已添加的工作区…'
+  // 媒体库里同时按片名与文件名找
+  if (inLibrary.value) return '搜索片名或文件名…'
+  return tab.browseMode === 'all' ? '搜索当前工作区…' : '搜索当前目录及子目录…'
+})
 
 // 防抖定时器
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -64,6 +77,8 @@ const DEBOUNCE_DELAY = 300 // 防抖延迟 300ms
  * @param tabId 目标标签页 id
  */
 function handleSearch(tabId: string) {
+  // 媒体库停在取值墙或未整理清单上时，搜索词要在整个库里找：先回到「全部」
+  fileStore.leaveLibraryWallForSearch(tabId)
   fileStore.reloadCurrentView(tabId)
 }
 

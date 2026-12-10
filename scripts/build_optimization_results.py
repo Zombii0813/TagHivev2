@@ -29,7 +29,7 @@ ITEMS = [
     ("R06", "B", "隐藏详情释放播放器", "隐藏或无选择时卸载详情；销毁时暂停并清除 src/load。多选时仍预览并探测最后点选的活动文件。", "生命周期源码检查与布局验证；多选时的媒体信息及旧请求丢弃回归通过。未完成真实长视频/转码播放验证，播放进度跨卸载恢复未新增。", "src-ui/src/views/DetailPanel.vue", "onBeforeUnmount"),
     ("R08", "B", "明确全选范围与逐项删除结果", "菜单/按钮明确全选已加载；工具栏、右键和 Delete 复用固定名称清单。删除不中断后续项，失败清单留待重试，文案明确系统回收站。", "实际组件 actions 验证选择变化、首轮失败后继续及仅重试失败项。沿用逐文件 API，未新增整批删除端点或全结果选择。", "src-ui/src/components/BatchOperations.vue", "async function deleteSelectedFiles"),
     ("R10", "B", "缩略图结果保留上限", "保留兼容轮询，结果队列固定 256，满时丢最旧结果；WebSocket 照常广播，统计返回 retained_results。", "合成完成事件超过容量后仍仅保留 256 条；未进行长时 RSS 稳态压测。", "src-python/app/core/async_thumbnail.py", "self.result_queue: Queue"),
-    ("R14", "B", "缩略图优先级与去重", "仅在有空闲 worker 时派发；按文件版本和尺寸去重、提升优先级；视口外 medium 排队请求淘汰，失败缓存 30 秒且有上限。", "阻塞 worker 测优先级、去重、视口淘汰、负缓存。未补做连续滚过 2000 项的就绪 P95。", "src-python/app/core/async_thumbnail.py", "def _process_queue"),
+    ("R14", "B", "缩略图优先级与去重", "仅在有空闲 worker 时派发；按文件版本和尺寸去重、提升优先级；视口外 medium 排队请求淘汰，失败缓存 30 秒且有上限。（文件卡片与媒体卡片封面后改取原比例 large-fit，同样在视口外淘汰范围内）", "阻塞 worker 测优先级、去重、视口淘汰、负缓存。未补做连续滚过 2000 项的就绪 P95。", "src-python/app/core/async_thumbnail.py", "def _process_queue"),
     ("R16", "B", "扫描串行、取消与跳过未变更", "未变化文件零 UPDATE；手动扫描全局串行、去重排队、UUID 标识、限频进度和 remaining 余量；支持取消并跳过过期索引清理。", "零 UPDATE、取消保留索引、队列串行/余量/取消测试。保留快速计数预遍历，尚未合并为单遍；未测 10 万真实文件首扫/重扫。", "src-python/app/api/websocket.py", "async def start_scan"),
     ("R18", "B", "刷新保留加载深度与滚动", "变更路径仅标脏相关工作区标签页，非活动页惰性刷新；500ms 合并事件，成功后替换结果，按已加载条数重新取数并恢复滚动。", "无关工作区不请求；1500 条加载深度及 7200px 滚动恢复回归。未改为逐行增量协议。", "src-ui/src/stores/files.ts", "async function refreshChangedPaths"),
     ("L02", "B", "筛选与选择共用稳定上下文栏", "文件区上方常驻 40px 上下文栏，范围/筛选与选择操作原位切换；筛选详情保留在浮层，窄窗操作收进更多；时长覆盖与扫描并入底部任务入口。", "隔离浏览器在 600/1000/1280/1680px 四档宽度验证 32 种状态，文件区顶部和高度不变，上下文栏 40px、底栏 36px，无横向溢出；切换排序后补探测仍可取消的回归通过。", "src-ui/src/components/BrowserContextBar.vue", 'class="browser-context-bar"'),
@@ -37,9 +37,9 @@ ITEMS = [
     ("L04", "B", "多选时显示最后点选的文件详情", "按用户偏好，多选时右侧显示最后点选文件的预览、属性和标签；右侧标签编辑仅作用于该文件。上方操作条处理批量标签和删除，底栏保留加载量与总数。", "实际组件渲染和 actions 验证连续多选、媒体信息、旧请求丢弃及单文件标签保存；保留全部选择。", "src-ui/src/views/DetailPanel.vue", "const selectedFile"),
     ("L05", "B", "文件与标签页键盘操作", "标签页采用 tablist/tab、方向/Home/End/新增原生按钮；文件 roving focus、方向/Space/Enter，补齐 F2/Delete/Esc，快捷键避开输入框及弹窗。", "浏览器验证标签切换、方向键、F2、Delete 确认、Esc；未以读屏工具及长距离虚拟滚动完成整套验收。", "src-ui/src/composables/useFileNavigation.ts", "export function useFileNavigation"),
     ("R09", "C", "稳定排序与自然排序索引", "统一排序白名单和 ID 同值次序，未知时长始终末尾；schema v2 增加自然名称及 parent_dir+名称索引。保留 OFFSET 接口。", "10k/100k 合成库首屏与深页对照；100k 深页 P95 1172.02→148.66ms。现有游标接口未整体迁移。", "src-python/app/db/sorting.py", "def file_order"),
-    ("R17", "C", "目录封面在 SQL 内限量", "每个直接子目录查询稳定的前 4 个 image/video ID，取消整棵子树媒体候选在 Python 中物化和自然排序。", "源码确保每目录 LIMIT 4；当前未取得 10k/100k 资源管理器根目录打开 P95，目录较多时需观察逐目录查询成本。", "src-python/app/api/routes.py", "cover_map = {"),
+    ("R17", "C", "目录封面在 SQL 内限量", "每个直接子目录查询稳定的前 4 个 image/video ID，取消整棵子树媒体候选在 Python 中物化和自然排序。（后来同一条查询连同路径、大小与修改时间一起取出，前端按路径对应缩略图就绪事件，封面生成后自动换上）", "源码确保每目录 LIMIT 4；当前未取得 10k/100k 资源管理器根目录打开 P95，目录较多时需观察逐目录查询成本。", "src-python/app/api/routes.py", "cover_rows = {"),
     ("R19", "C", "时长覆盖率与主动补探测", "时长排序显示已知/总媒体数及未知末尾说明；提供用户主动补探测，固定最多 1000 项、单线程、进度与取消，写入前重查文件签名。", "覆盖率、固定快照、取消和旧版本不写回用例；浏览器验证入口。提取器以桩隔离，真实视频批次吞吐未测。", "src-python/app/api/media.py", "def start_probe"),
-    ("L06", "C", "稳定选中态与紧凑密度", "移除卡片位移/选中脉冲，统一语义选中态，增加紧凑密度及 prefers-reduced-motion；虚拟列表尺寸跟随偏好。", "布局和构建验证；未实测 GPU/滚动帧耗时，未据此进一步削减模糊效果。", "src-ui/src/styles/index.css", "/* 密度与虚拟列表行高保持同步。 */"),
+    ("L06", "C", "稳定选中态与紧凑密度", "移除卡片位移/选中脉冲，统一语义选中态，增加紧凑密度及 prefers-reduced-motion；虚拟列表尺寸跟随偏好。（紧凑密度后改为常驻，不再提供开关，紧凑数值写进卡片与列表项的基础样式，虚拟列表行高改为固定常量，见 UI-03-08）", "布局和构建验证；未实测 GPU/滚动帧耗时，未据此进一步削减模糊效果。", "src-ui/src/styles/index.css", "@media (prefers-reduced-motion: reduce) {"),
 ]
 
 
@@ -116,17 +116,17 @@ def module_reference():
     layout = f'''<figure class="module-figure"><div class="table-scroll" tabindex="0" role="region" aria-label="界面模块位置示意图，可横向滚动">
       <div class="module-map">
         <div class="module-map-menu">{link('UI-01')}</div>
-        <div class="module-map-sidebar"><div>{link('UI-02')}</div>{link('UI-02-01')}{link('UI-02-02')}{link('UI-02-03')}<span>标签搜索 · 筛选模式 · 标签树</span>{link('UI-02-08')}<small>折叠时显示捷径</small></div>
+        <div class="module-map-sidebar"><div>{link('UI-02')}</div>{link('UI-02-01')}{link('UI-02-02')}{link('UI-02-09')}{link('UI-02-03')}<span>标签搜索 · 筛选模式 · 标签树</span>{link('UI-02-08')}<small>折叠时显示媒体库图标与标签捷径</small></div>
         <div class="module-map-grip">{link('UI-12-01')}</div>
         <div class="module-map-center">
-          <div>{link('UI-03')}<small>文件搜索 · 类型 · 排序 · 浏览模式 · 视图 · 密度</small></div>
+          <div>{link('UI-03')}<small>文件搜索 · 类型 · 排序 · 浏览模式 · 视图 · 卡片大小</small></div>
           <div>{link('UI-04')}</div>
           <div>{link('UI-06')} / {link('UI-07')}<small>共用固定 40px 上下文栏，按选择状态原位切换。</small></div>
-          <div class="module-map-browser">{link('UI-08')}<p>{link('UI-08-01')} / {link('UI-08-02')}</p><p>{link('UI-08-05')} · {link('UI-08-06')}</p><p>{link('UI-08-07')} / {link('UI-08-08')}</p><small>路径与目录卡片用于资源管理器模式；导航窗按模式悬浮显示。</small></div>
+          <div class="module-map-browser">{link('UI-08')}<p>{link('UI-08-01')} / {link('UI-08-02')}</p><p>{link('UI-08-05')} · {link('UI-08-06')}</p><p>{link('UI-08-07')} / {link('UI-08-08')}</p><p>{link('UI-08-11')} · {link('UI-08-12')}</p><p>{link('UI-08-13')} / {link('UI-08-16')} / {link('UI-08-17')} · {link('UI-08-14')} · {link('UI-08-15')}</p><small>路径与目录卡片用于资源管理器模式；导航窗按模式悬浮显示；媒体库视角下维度条常在（库的范围目录被删光时整块换成重选范围引导），其下是取值墙，或者由取值页头（或列表提示条、未整理维度芯片条）、交叉筛选条与媒体卡片组成的文件列表。</small></div>
           <div class="conditional">{link('UI-10')} · 失败时</div><div>{link('UI-11')}<small>{link('UI-05')} · 与扫描共用任务入口</small></div>
         </div>
         <div class="module-map-grip">{link('UI-12-02')}</div>
-        <div class="module-map-detail"><div>{link('UI-09')}</div>{link('UI-09-01')}{link('UI-09-02')}{link('UI-09-03')}<small>多选跟随最后点选文件；窄窗使用抽屉。</small></div>
+        <div class="module-map-detail"><div>{link('UI-09')}</div>{link('UI-09-01')}{link('UI-09-02')}{link('UI-09-03')}{link('UI-09-06')}{link('UI-09-08')}{link('UI-09-07')}<small>多选跟随最后点选文件；窄窗使用抽屉；媒体库视角下以媒体信息区代替文件标签区；资源管理器模式下单击目录卡片显示目录详情。</small></div>
       </div></div><figcaption>点击区域名称跳至模块索引。虚线区域按状态显示；布局图表示位置关系，浮动导航不占固定列。UI-12 为两侧面板调节条。</figcaption></figure>'''
     tables = []
     for title, rows in MODULE_GROUPS:
@@ -219,7 +219,7 @@ UI_TEMPLATE = r'''<!doctype html>
 <li>从项目根目录运行以下命令，同步更新本页和优化结果报告；生成时会校验编号唯一性、父模块及源码锚点。</li></ol>
 <pre>src-python/.venv/Scripts/python.exe scripts/build_optimization_results.py</pre>
 <p>本页为生成文档，请修改命名源或生成脚本后重新生成。<code>docs/ui-layout.html</code> 纳入版本管理；完整优化结果报告仍输出到 <code>reports/taghive-optimization-results-2026-11-12.html</code>。</p>
-<p class="note">布局修改后检查长路径、筛选、单选/多选、窄窗菜单、详情抽屉及后台任务同时出现的状态。UI-06/07 共用 40px 上下文栏，底栏固定 36px；UI-05/06/07 的状态切换不应挤动文件区域。</p>
+<p class="note">布局修改后检查长路径、筛选、单选/多选、窄窗菜单、详情抽屉及后台任务同时出现的状态。UI-06/07 共用 40px 上下文栏，底栏固定 36px；UI-05/06/07 的状态切换不应挤动文件区域。媒体库视角另查“全部”、取值墙、取值页、未整理清单（含按维度看）四种位置，以及还没有媒体库、库还没有维度、维度还没有取值、范围跨多个工作区时的提示；另查切换工作区时媒体库列表不变、点工作区回到工作区视角并恢复原来的浏览模式。资源管理器模式另查单击、右键选中目录卡片时的 UI-09-07 目录详情区，以及目录与文件的选择互斥。</p>
 </section></main><footer>TagHive · 界面布局与模块定位</footer></body></html>'''
 
 

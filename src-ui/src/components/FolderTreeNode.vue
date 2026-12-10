@@ -39,8 +39,8 @@
       <!-- 文件夹名称 -->
       <span class="node-name">{{ folder.name }}</span>
       
-      <!-- 文件数量 -->
-      <span class="file-count">({{ folder.file_count }})</span>
+      <!-- 文件数量（只算当前层级） -->
+      <span class="file-count">({{ directFileCount(folder) }})</span>
     </div>
     
     <!-- 子文件夹 -->
@@ -63,11 +63,13 @@
 import { ref, watch } from 'vue'
 import { Folder, FolderOpened, ArrowRight, ArrowDown } from '@element-plus/icons-vue'
 import type { FolderNode } from '../types'
+import { directFileCount } from '../utils/folderCount'
 import {
   setItemDragData,
   clearItemDragState,
   hasItemDrag,
   getItemDrag,
+  itemDropEffect,
 } from '../utils/dragItems'
 
 const props = defineProps<{
@@ -142,7 +144,7 @@ function handleDragOver(event: DragEvent) {
   event.preventDefault()
   isDropActive.value = true
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = event.ctrlKey || event.metaKey ? 'copy' : 'move'
+    event.dataTransfer.dropEffect = itemDropEffect(event)
   }
 }
 

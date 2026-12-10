@@ -79,6 +79,40 @@ def schedule_folder_tree_changed(workspace: str | None = None) -> None:
         logger.error(f"schedule_folder_tree_changed failed: {e}")
 
 
+async def broadcast_libraries_changed(library_ids: list[int]) -> None:
+    """广播媒体库清单变更事件。
+
+    范围目录随目录的移动或删除被改写后，触发前端重取库清单。
+
+    Args:
+        library_ids: 范围发生变化的媒体库 ID
+    """
+    if not connected_clients:
+        return
+    await sio.emit("libraries_changed", {"library_ids": library_ids})
+
+
+def schedule_libraries_changed(library_ids: list[int]) -> None:
+    """从同步路由处理函数把媒体库清单变更广播调度到主事件循环。
+
+    没有库受影响时什么都不做。
+
+    Args:
+        library_ids: 范围发生变化的媒体库 ID
+    """
+    if not library_ids:
+        return
+    loop = get_main_loop()
+    if loop is None or not connected_clients:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(
+            broadcast_libraries_changed(list(library_ids)), loop
+        )
+    except Exception as e:
+        logger.error(f"schedule_libraries_changed failed: {e}")
+
+
 def schedule_thumbnail_broadcast(result, task) -> None:
     """异步生成器工作线程的回调：把广播协程调度到主事件循环。
 

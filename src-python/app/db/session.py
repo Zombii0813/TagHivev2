@@ -96,6 +96,94 @@ def _register_natural_collation(engine) -> None:
         dbapi_conn.execute("PRAGMA busy_timeout=30000")
         dbapi_conn.execute("PRAGMA synchronous=NORMAL")
 
+
+# 写语句的开头关键字（含建表、删表等结构改动）。以 WITH 开头的写语句、触发器带出的改动
+# 不靠关键字识别，由连接上累计改动的行数识别，见 _register_change_tracking
+_WRITE_KEYWORDS = ("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER")
+# 连接信息字典里的标记：这条连接自借出以来改过数据（提交或回滚后随归还清除）
+_PENDING_WRITE_KEY = "taghive_pending_write"
+# 连接信息字典里记下的 sqlite3.Connection.total_changes，用来发现新的改动
+_TOTAL_CHANGES_KEY = "taghive_total_changes"
+
+
+def _is_write_statement(statement: str) -> bool:
+    """判断一条 SQL 是否以写语句关键字开头。
+
+    Args:
+        statement: 即将执行的 SQL 文本
+
+    Returns:
+        以写语句关键字开头时为 True
+    """
+    return statement.lstrip()[:7].upper().startswith(_WRITE_KEYWORDS)
+
+
+def _register_change_tracking(engine) -> None:
+    """跟踪写入，维护 core.query_cache 的数据版本号。
+
+    两种信号任一出现就算写入：语句以写语句关键字开头（执行前判断，语句执行失败也算），
+    或者连接上累计改动的行数（sqlite3.Connection.total_changes，含触发器改动的行）
+    比上次记下的多了（执行后判断，覆盖以 WITH 开头的 INSERT/UPDATE/DELETE）。
+    出现写入时版本号立即加一，并给连接打上「有未提交的写入」标记；带标记的连接
+    归还连接池时（Session 在提交或回滚后立即归还）再加一。第二次加一保证：提交之前
+    按新版本号缓存的旧数据，在提交之后也不会再被取到。
+
+    Args:
+        engine: 刚创建的 SQLAlchemy 引擎
+    """
+    from ..core.query_cache import bump_data_generation
+
+    def mark_written(info: dict) -> None:
+        """给连接打上未提交写入的标记，版本号加一。"""
+        info[_PENDING_WRITE_KEY] = True
+        bump_data_generation()
+
+    @event.listens_for(engine, "connect")
+    def _on_connect(dbapi_conn, connection_record):  # noqa: ANN001
+        connection_record.info[_TOTAL_CHANGES_KEY] = dbapi_conn.total_changes
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _on_before_execute(conn, _cursor, statement, _parameters, _context, _executemany):  # noqa: ANN001
+        if _is_write_statement(statement):
+            mark_written(conn.info)
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def _on_after_execute(conn, cursor, _statement, _parameters, _context, _executemany):  # noqa: ANN001
+        info = conn.info
+        changes = cursor.connection.total_changes
+        if changes != info.get(_TOTAL_CHANGES_KEY):
+            info[_TOTAL_CHANGES_KEY] = changes
+            mark_written(info)
+
+    @event.listens_for(engine, "checkin")
+    def _on_checkin(dbapi_conn, connection_record):  # noqa: ANN001
+        if connection_record is None:
+            return
+        info = connection_record.info
+        written = info.pop(_PENDING_WRITE_KEY, False)
+        if dbapi_conn is not None:
+            # 执行失败的语句不触发 after_cursor_execute，它留下的改动在这里补上
+            changes = dbapi_conn.total_changes
+            written = written or changes != info.get(_TOTAL_CHANGES_KEY)
+            info[_TOTAL_CHANGES_KEY] = changes
+        if written:
+            bump_data_generation()
+
+
+def has_pending_writes(session: Session) -> bool:
+    """会话当前的事务里是否改过数据（尚未提交或回滚）。
+
+    这样的会话能看到自己未提交的改动，读写共享缓存都会出错：
+    存进去的结果别的会话看不到对应数据，取出来的结果又不含自己的改动。
+
+    Args:
+        session: 数据库会话
+
+    Returns:
+        有未提交的写入时为 True
+    """
+    return bool(session.connection().info.get(_PENDING_WRITE_KEY))
+
 # 连接池配置常量
 POOL_SIZE = 5              # 连接池保持的连接数
 MAX_OVERFLOW = 10          # 连接池最大溢出连接数
@@ -128,6 +216,11 @@ def init_db(db_path: Path) -> None:
             pool_pre_ping=True,  # 连接前 ping 检测，自动回收失效连接
         )
         _register_natural_collation(_engine)
+        _register_change_tracking(_engine)
+        # 换了数据库文件：上一个库的查询缓存全部作废
+        from ..core.query_cache import bump_data_generation, get_query_cache
+        bump_data_generation()
+        get_query_cache().clear()
         SessionLocal.configure(bind=_engine)
         with _engine.connect() as connection:
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
@@ -137,7 +230,7 @@ def init_db(db_path: Path) -> None:
         _engine_path = db_path
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 7
 
 
 def _ensure_schema() -> None:
@@ -187,6 +280,45 @@ def _ensure_schema() -> None:
             raw.execute('CREATE INDEX IF NOT EXISTS idx_files_name_natural ON files(name COLLATE "NATURAL", id)')
             raw.execute('CREATE INDEX IF NOT EXISTS idx_files_parent_name_natural ON files(parent_dir, name COLLATE "NATURAL", id)')
             raw.execute("PRAGMA user_version=2")
+        if version < 3:
+            # 媒体库：标签可设为浏览维度并带头像或封面，同级查重有了专用索引。
+            # media_libraries、media_library_facets、media_meta 三张新表已由
+            # init_db 里先执行的 create_all 建好，这里不重复建表。
+            existing = {row[1] for row in raw.execute("PRAGMA table_info(tags)")}
+            if "facet_kind" not in existing:
+                raw.execute("ALTER TABLE tags ADD COLUMN facet_kind TEXT")
+            if "cover_path" not in existing:
+                raw.execute("ALTER TABLE tags ADD COLUMN cover_path TEXT")
+            raw.execute("CREATE INDEX IF NOT EXISTS idx_tags_sibling_name ON tags(workspace, parent_id, name)")
+            raw.execute("PRAGMA user_version=3")
+        if version < 4:
+            # 媒体库的分面计数与交叉筛选按「取值 → 文件」查 file_tags：
+            # 只有 (tag_id) 的索引还要回表取 file_id，这个覆盖索引免去回表
+            raw.execute("CREATE INDEX IF NOT EXISTS idx_file_tags_tag_file ON file_tags(tag_id, file_id)")
+            raw.execute("PRAGMA user_version=4")
+        if version < 5:
+            # 媒体库不再属于某个工作区：范围目录可以有多个、可以跨工作区，
+            # 名称全局唯一；维度与取值随之改为全局标签
+            _migrate_libraries_v5(raw)
+            _globalize_facets_v5(raw)
+            raw.execute("PRAGMA user_version=5")
+        if version < 6:
+            # 维度分可交叉与不可交叉两种；历史维度一律可交叉，保持原来的行为。
+            # 全新的库已由 create_all 建出这一列，所以先判断列是否存在
+            existing = {row[1] for row in raw.execute("PRAGMA table_info(tags)")}
+            if "facet_multi" not in existing:
+                raw.execute("ALTER TABLE tags ADD COLUMN facet_multi BOOLEAN NOT NULL DEFAULT 1")
+            raw.execute("PRAGMA user_version=6")
+        if version < 7:
+            # 媒体信息加封面来源 cover_mode（NULL 即原来的默认行为，不用回填）；
+            # 媒体截图表 media_stills 已由 create_all 建好，这里只补索引。
+            # 全新的库与 v3 之前的库由 create_all 建出的 media_meta 已带这一列，先判断再加
+            existing = {row[1] for row in raw.execute("PRAGMA table_info(media_meta)")}
+            if "cover_mode" not in existing:
+                raw.execute("ALTER TABLE media_meta ADD COLUMN cover_mode TEXT")
+            raw.execute("CREATE INDEX IF NOT EXISTS idx_media_stills_file_position ON media_stills(file_id, position)")
+            raw.execute("CREATE INDEX IF NOT EXISTS idx_media_stills_path ON media_stills(path)")
+            raw.execute("PRAGMA user_version=7")
         violations = raw.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise RuntimeError(f"数据库外键校验失败: {violations[:5]}")
@@ -202,6 +334,125 @@ def _ensure_schema() -> None:
 def _schema_tables():
     """获取普通模型表，排除单独管理的虚拟表。"""
     return [table for table in Base.metadata.sorted_tables if table.name != "files_fts"]
+
+
+def _path_label(path: str | None) -> str:
+    """取路径末段作为显示名，迁移时给重名的媒体库、维度加后缀用。
+
+    Args:
+        path: 工作区路径；为空时返回空串
+
+    Returns:
+        路径末段；盘符根之类取不到末段时返回原串
+    """
+    trimmed = (path or "").replace("\\", "/").rstrip("/")
+    return trimmed.rsplit("/", 1)[-1] or trimmed
+
+
+def _unique_label(name: str, label: str, taken: set[str]) -> str:
+    """给名称挑一个不在 taken 里的写法，并登记进 taken。
+
+    先用原名；重名时加「（label）」；仍重名时再加序号。
+
+    Args:
+        name: 原名称
+        label: 区分用的后缀（通常是原工作区名）
+        taken: 已占用的名称，会被修改
+
+    Returns:
+        不重名的名称
+    """
+    candidates = [name]
+    if label:
+        candidates.append(f"{name}（{label}）")
+    for candidate in candidates:
+        if candidate not in taken:
+            taken.add(candidate)
+            return candidate
+    base = f"{name}（{label}" if label else f"{name}（"
+    number = 2
+    while f"{base} {number}）" in taken:
+        number += 1
+    unique = f"{base} {number}）"
+    taken.add(unique)
+    return unique
+
+
+def _migrate_libraries_v5(raw) -> None:
+    """schema v5：媒体库去掉 workspace 与 root_path 两列。
+
+    原来的范围目录搬进 media_library_roots（这张表已由 create_all 建好）；
+    不同工作区里的同名库加上原工作区名区分；侧栏顺序按「原工作区、原顺序」
+    合成一份全局顺序。SQLite 不能直接删带索引的列，这里照 v1 的做法重建表。
+    新安装的库已经是新结构，什么都不做。
+
+    Args:
+        raw: 已开启事务、关闭外键检查的原生连接
+    """
+    columns = {row[1] for row in raw.execute("PRAGMA table_info(media_libraries)")}
+    if "root_path" not in columns:
+        return
+    from sqlalchemy.schema import CreateIndex, CreateTable
+    from .models import MediaLibrary
+
+    raw.execute(
+        "INSERT OR IGNORE INTO media_library_roots (library_id, path, position) "
+        "SELECT id, root_path, 0 FROM media_libraries WHERE root_path IS NOT NULL AND root_path != ''"
+    )
+    order_by = "workspace, position, id" if "workspace" in columns else "position, id"
+    workspace_column = "workspace" if "workspace" in columns else "NULL"
+    rows = raw.execute(
+        f"SELECT id, {workspace_column}, name FROM media_libraries ORDER BY {order_by}"
+    ).fetchall()
+    taken: set[str] = set()
+    updates = [
+        (_unique_label(name, _path_label(workspace), taken), index, library_id)
+        for index, (library_id, workspace, name) in enumerate(rows)
+    ]
+
+    create_sql = str(CreateTable(MediaLibrary.__table__).compile(_engine))
+    raw.execute(create_sql.replace("media_libraries", "media_libraries_v5", 1))
+    raw.execute(
+        "INSERT INTO media_libraries_v5 (id, name, card_style, media_types, icon, position, created_at) "
+        "SELECT id, name, card_style, media_types, icon, position, created_at FROM media_libraries"
+    )
+    raw.executemany("UPDATE media_libraries_v5 SET name = ?, position = ? WHERE id = ?", updates)
+    raw.execute("DROP TABLE media_libraries")
+    raw.execute("ALTER TABLE media_libraries_v5 RENAME TO media_libraries")
+    for index in MediaLibrary.__table__.indexes:
+        raw.execute(str(CreateIndex(index, if_not_exists=True).compile(_engine)))
+
+
+def _globalize_facets_v5(raw) -> None:
+    """schema v5：维度与它的全部后代改为全局标签（workspace 为空）。
+
+    媒体库可以跨工作区以后，维度与取值必须在每个工作区都能用。改作用域可能与
+    已有的全局顶级标签重名，这时给维度加上原工作区名区分；维度下的标签都挂在
+    维度自己下面，不会重名。
+
+    Args:
+        raw: 已开启事务、关闭外键检查的原生连接
+    """
+    facets = raw.execute(
+        "SELECT id, name, workspace FROM tags "
+        "WHERE parent_id IS NULL AND facet_kind IS NOT NULL AND facet_kind != '' AND workspace IS NOT NULL "
+        "ORDER BY id"
+    ).fetchall()
+    if not facets:
+        return
+    taken = {
+        row[0] for row in raw.execute("SELECT name FROM tags WHERE workspace IS NULL AND parent_id IS NULL")
+    }
+    for facet_id, name, workspace in facets:
+        unique = _unique_label(name, _path_label(workspace), taken)
+        raw.execute(
+            "WITH RECURSIVE subtree(id) AS ("
+            " SELECT ? UNION SELECT t.id FROM tags t JOIN subtree s ON t.parent_id = s.id"
+            ") UPDATE tags SET workspace = NULL WHERE id IN (SELECT id FROM subtree)",
+            (facet_id,),
+        )
+        if unique != name:
+            raw.execute("UPDATE tags SET name = ? WHERE id = ?", (unique, facet_id))
 
 
 def _get_table_sql(connection, table_name: str) -> str | None:

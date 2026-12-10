@@ -38,7 +38,7 @@
       v-else-if="entries.length === 0"
       class="picker-status"
     >
-      {{ searchMode ? '工作区内未找到匹配文件' : '此目录为空' }}
+      {{ emptyText }}
     </div>
     <div v-else class="picker-grid">
       <div
@@ -55,12 +55,13 @@
             <el-icon :size="44" color="#e0a93b"><Folder /></el-icon>
           </template>
           <template v-else>
-            <img
+            <!-- 缩略图未生成时后端先回透明占位，ThumbnailImage 会等 thumbnail_ready 或退避重试后自动换上；
+                 与文件网格同一规格，看过的图直接命中缓存 -->
+            <ThumbnailImage
               v-if="entry.fileType === 'image' || entry.fileType === 'video'"
-              :src="thumbUrl(entry)"
-              :alt="entry.name"
-              loading="lazy"
-              @error="onImgError"
+              class="thumb-img"
+              :file="entry"
+              :size="GRID_COVER_SIZE"
             />
             <el-icon v-else :size="40">
               <Document v-if="entry.fileType === 'doc'" />
@@ -86,7 +87,7 @@
         :disabled="!selectedFile"
         @click="confirmSelected"
       >
-        关联此文件
+        {{ confirmText || '关联此文件' }}
       </el-button>
     </div>
   </div>
@@ -105,13 +106,20 @@ import {
 } from '@element-plus/icons-vue'
 import { fileApi } from '../api/files'
 import { folderApi } from '../api/folders'
-import { thumbnailApi } from '../api/thumbnails'
+import ThumbnailImage from './ThumbnailImage.vue'
+import { GRID_COVER_SIZE } from '../utils/cardLayout'
 import type { FileSummary, FolderNode } from '../types'
 
 const props = defineProps<{
   workspace: string
   initialKeyword?: string
   placeholder?: string
+  /** 只列出这一类文件（如 image）；不传则列出全部 */
+  fileType?: string
+  /** 底部确认按钮的文字；不传为「关联此文件」 */
+  confirmText?: string
+  /** 打开时所在的目录，须在工作区内；不传则从工作区根开始 */
+  initialPath?: string
 }>()
 const emit = defineEmits<{
   (e: 'pick', file: FileSummary): void
@@ -128,6 +136,9 @@ interface FileEntry {
   name: string
   path: string
   fileType: string
+  /** 文件大小与修改时间：缩略图的内容版本，交给 ThumbnailImage 拼进地址 */
+  size: number
+  modified_at?: number
 }
 type Entry = FolderEntry | FileEntry
 
@@ -137,13 +148,18 @@ const folders = ref<FolderEntry[]>([])
 const files = ref<FileEntry[]>([])
 const searchHits = ref<FileEntry[]>([])
 const folderTree = ref<FolderNode[]>([])
-const currentPath = ref<string>(props.workspace)
+const currentPath = ref<string>(startPath())
 const selectedKey = ref<string | null>(null)
 
 let searchSeq = 0
 let debounceTimer: number | null = null
 
 const searchMode = computed(() => keyword.value.trim().length > 0)
+
+const emptyText = computed(() => {
+  if (props.fileType === 'image') return searchMode.value ? '工作区内未找到匹配的图片' : '此目录里没有图片'
+  return searchMode.value ? '工作区内未找到匹配文件' : '此目录为空'
+})
 
 const entries = computed<Entry[]>(() => {
   if (searchMode.value) return searchHits.value
@@ -211,6 +227,13 @@ function normalizePath(p: string): string {
   return p.replace(/\\/g, '/').replace(/\/+$/, '')
 }
 
+/** 打开时所在的目录：给了 initialPath 且它在工作区内就用它，否则是工作区根 */
+function startPath(): string {
+  const root = normalizePath(props.workspace)
+  const wanted = props.initialPath ? normalizePath(props.initialPath) : ''
+  return wanted && wanted.startsWith(root + '/') ? wanted : props.workspace
+}
+
 function fileKey(e: FileEntry): string {
   return 'f:' + e.id
 }
@@ -256,13 +279,17 @@ async function loadCurrentDir() {
       path: n.path,
     }))
     const result = await folderApi.getContents(currentPath.value, 0, 500, 'name', false)
-    files.value = result.files.map(f => ({
-      kind: 'file' as const,
-      id: f.id,
-      name: f.name,
-      path: f.path,
-      fileType: f.type,
-    }))
+    files.value = result.files
+      .filter(f => !props.fileType || f.type === props.fileType)
+      .map(f => ({
+        kind: 'file' as const,
+        id: f.id,
+        name: f.name,
+        path: f.path,
+        fileType: f.type,
+        size: f.size,
+        modified_at: f.modified_at,
+      }))
   } catch {
     folders.value = []
     files.value = []
@@ -289,6 +316,7 @@ async function runSearch(text: string) {
     const result = await fileApi.search({
       text,
       root: props.workspace,
+      types: props.fileType ? [props.fileType] : undefined,
       limit: 200,
       offset: 0,
       use_fts: false,
@@ -300,6 +328,8 @@ async function runSearch(text: string) {
       name: f.name,
       path: f.path,
       fileType: f.type,
+      size: f.size,
+      modified_at: f.modified_at,
     }))
   } catch {
     if (seq === searchSeq) searchHits.value = []
@@ -346,15 +376,6 @@ function onDblClick(e: Entry) {
   }
 }
 
-function thumbUrl(e: FileEntry): string {
-  return thumbnailApi.getThumbnailUrl(e.id, 'medium')
-}
-
-function onImgError(ev: Event) {
-  const img = ev.target as HTMLImageElement
-  img.style.display = 'none'
-}
-
 function relativePath(p: string): string {
   if (!p) return ''
   const root = normalizePath(props.workspace)
@@ -369,7 +390,8 @@ function confirmPick(e: FileEntry) {
     name: e.name,
     path: e.path,
     type: e.fileType,
-    size: 0,
+    size: e.size,
+    modified_at: e.modified_at,
     tag_ids: [],
   })
 }
@@ -475,10 +497,9 @@ function confirmSelected() {
   overflow: hidden;
   flex-shrink: 0;
 }
-.thumb img {
+.thumb-img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
 }
 .cell-name {
   margin-top: 4px;

@@ -18,7 +18,7 @@
         class="tree-node root-node"
         :class="{ selected: selectedPath === rootPath }"
         @click="selectFolder(rootPath)"
-        @contextmenu.prevent="handleNodeContextMenu({ folder: { name: rootName, path: rootPath, file_count: totalFiles, children: [], is_expanded: true }, event: $event })"
+        @contextmenu.prevent="handleNodeContextMenu({ folder: { name: rootName, path: rootPath, file_count: totalFiles, direct_file_count: totalFiles, children: [], is_expanded: true }, event: $event })"
       >
         <el-icon class="node-icon"><Folder /></el-icon>
         <span class="node-name">{{ rootName }}</span>

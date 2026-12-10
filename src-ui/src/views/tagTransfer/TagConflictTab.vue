@@ -1,7 +1,7 @@
 <template>
   <div class="tag-conflict-tab">
     <div v-if="!hasConflict" class="empty-hint">
-      没有同名冲突的标签，将全部新建。
+      没有同级同名的标签，将全部新建。
     </div>
     <div v-else class="conflict-list">
       <div v-for="t in conflictTags" :key="t.export_id" class="conflict-row">

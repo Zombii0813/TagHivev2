@@ -4,10 +4,6 @@ interface TagDragPayload {
   tagId: number
 }
 
-interface NativeDroppedFile extends File {
-  path?: string
-}
-
 export interface TagDragMeta {
   tagId: number
   name: string
@@ -28,22 +24,6 @@ export function isTagDragInProgress(): boolean {
 
 export function getDragTagId(): number | null {
   return _dragTagId
-}
-
-function parseFileUri(rawValue: string): string | null {
-  if (!rawValue.startsWith('file://')) {
-    return null
-  }
-
-  try {
-    let decoded = decodeURIComponent(rawValue.replace('file://', ''))
-    if (/^\/[A-Za-z]:/.test(decoded)) {
-      decoded = decoded.slice(1)
-    }
-    return decoded
-  } catch {
-    return null
-  }
 }
 
 export function getDragMeta(): TagDragMeta | null {
@@ -144,36 +124,4 @@ export function hasTagDrag(event: DragEvent): boolean {
 export function hasExternalFiles(event: DragEvent): boolean {
   const types = event.dataTransfer?.types
   return !!types && Array.from(types).includes('Files')
-}
-
-export function getDroppedFilePaths(event: DragEvent): string[] {
-  const paths = new Set<string>()
-  const dataTransfer = event.dataTransfer
-
-  if (!dataTransfer) {
-    return []
-  }
-
-  Array.from(dataTransfer.files).forEach(file => {
-    const nativePath = (file as NativeDroppedFile).path
-    if (nativePath) {
-      paths.add(nativePath)
-    }
-  })
-
-  const uriList = dataTransfer.getData('text/uri-list')
-  if (uriList) {
-    uriList
-      .split(/\r?\n/)
-      .map((line: string) => line.trim())
-      .filter((line: string) => line && !line.startsWith('#'))
-      .forEach((line: string) => {
-        const parsed = parseFileUri(line)
-        if (parsed) {
-          paths.add(parsed)
-        }
-      })
-  }
-
-  return Array.from(paths)
 }

@@ -1,83 +1,89 @@
 <template>
+  <!-- 外观与 UI-08-15 媒体卡片统一（共用样式见 styles/cards.css 的 .th-card）：卡片透明，
+       圆角与阴影画在封面上，封面图按比例缩放后填满方形封面框、居中裁剪 -->
   <div
     class="file-card"
-    :class="{ selected, 'multi-select': multiSelect }"
+    :class="['th-card', { selected, active, 'multi-select': multiSelect, 'pick-pulse': pulsing }]"
     :title="file.name"
     :style="cardStyle"
   >
-    <div class="thumbnail" :style="thumbnailStyle">
-      <div v-if="hasThumbnail" class="image-container">
-        <!-- 占位符 -->
-        <div v-if="!imageLoaded" class="image-placeholder">
-          <el-icon :size="32">
-            <Picture v-if="file.type === 'image'" />
-            <VideoCamera v-else-if="file.type === 'video'" />
-          </el-icon>
-          <button v-if="imageError" type="button" @click.stop="retry">预览失败，重试</button>
-          <div v-else class="loading-spinner"></div>
-        </div>
-        <!-- 实际图片 -->
-        <img
-          :src="thumbnailUrl"
-          :alt="file.name"
-          loading="lazy"
-          draggable="false"
-          @load="handleImageLoad"
-          @error="handleImageError"
-          :class="{ 'image-loaded': imageLoaded, 'image-error': imageError }"
-        />
+    <div class="cover">
+      <!-- 换图时垫在下面的上一张图：新图载入并解码完成、淡入之后才撤掉，中间不退回占位 -->
+      <img
+        v-if="staleUrl"
+        class="cover-stale"
+        :src="staleUrl"
+        alt=""
+        aria-hidden="true"
+        draggable="false"
+      />
+      <!-- 保留 loading="lazy"：资源管理器的文件网格不虚拟化，一页文件都挂着，靠它推迟视口外的请求 -->
+      <img
+        v-if="hasThumbnail && thumbnailUrl"
+        :src="thumbnailUrl"
+        :alt="file.name"
+        loading="lazy"
+        draggable="false"
+        :class="{ ready: imageLoaded, instant: imageInstant }"
+        @load="handleImageLoad"
+        @error="handleImageError"
+      />
+      <!-- 封面还没出来、出不来，或者这类文件本来就没有画面时的占位；换图期间有旧图垫着时不出现 -->
+      <div v-if="!imageLoaded && !staleUrl" class="cover-placeholder">
+        <el-icon :size="hasThumbnail ? 24 : 40">
+          <Picture v-if="file.type === 'image'" />
+          <VideoCamera v-else-if="file.type === 'video'" />
+          <Headset v-else-if="file.type === 'audio'" />
+          <Document v-else-if="file.type === 'doc'" />
+          <Folder v-else />
+        </el-icon>
+        <button v-if="imageError" type="button" class="cover-retry" @click.stop="retry">预览失败，重试</button>
       </div>
-      <el-icon v-else :size="48">
-        <Document v-if="file.type === 'doc'" />
-        <VideoCamera v-else-if="file.type === 'video'" />
-        <Headset v-else-if="file.type === 'audio'" />
-        <Folder v-else />
-      </el-icon>
-    </div>
-    <div class="info">
-      <div class="name" :title="file.name">{{ file.name }}</div>
-      <div class="meta">
-        <span class="size">{{ formatSize(file.size) }}</span>
-        <span v-if="file.tag_ids.length" class="tag-count">
-          {{ file.tag_ids.length }} 个标签
-        </span>
+      <div
+        class="card-check"
+        :class="{ checked: selected }"
+        @click.stop="emit('checkbox-click', file.id)"
+      >
+        <svg viewBox="0 0 12 12" class="check-icon" aria-hidden="true">
+          <polyline points="2,6 5,9 10,3" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
       </div>
     </div>
-    <div class="tags-indicator">
-      <span
-        v-for="tagId in file.tag_ids.slice(0, 3)"
-        :key="tagId"
-        class="tag-dot"
-        :style="{ backgroundColor: getTagColor(tagId) }"
-      ></span>
-    </div>
-
-    <!-- 右下角选择框 -->
-    <div
-      class="select-checkbox"
-      :class="{ checked: selected }"
-      @click.stop="emit('checkbox-click', file.id)"
-    >
-      <svg v-if="selected" viewBox="0 0 12 12" class="check-icon">
-        <polyline points="2,6 5,9 10,3" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
+    <div class="card-title">{{ file.name }}</div>
+    <div class="card-meta">
+      <span class="size">{{ formatSize(file.size) }}</span>
+      <span v-if="shownTagIds.length" class="tag-count">
+        <span
+          v-for="tagId in shownTagIds.slice(0, 3)"
+          :key="tagId"
+          class="tag-dot"
+          :style="{ backgroundColor: getTagColor(tagId) }"
+        ></span>{{ shownTagIds.length }} 个标签
+      </span>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, inject } from 'vue'
+import { FILE_PULSE_KEY } from './filePulse'
+import { useCoverSwap } from '../composables/useCoverSwap'
 import { useThumbnail } from '../composables/useThumbnail'
 import { Document, VideoCamera, Headset, Folder, Picture } from '@element-plus/icons-vue'
+import { useFileStore } from '../stores/files'
 import { useTagStore } from '../stores/tags'
 import type { FileSummary } from '../types'
+import { CARD_GAP, CARD_PADDING, GRID_COVER_SIZE } from '../utils/cardLayout'
 
 const props = defineProps<{
   // 仅使用 FileSummary 字段（id/name/path/type/size/tag_ids）；
   // 列表与 explorer 网格传入的都是 FileSummary。
   file: FileSummary
   selected: boolean
+  /** 是否为详情栏正在显示的那一项：描边加深 */
+  active?: boolean
   multiSelect?: boolean
+  /** 卡片宽度（像素），即卡片大小滑块的值；高度见 utils/cardLayout.ts 的 fileCardHeight */
   size?: number
 }>()
 
@@ -86,38 +92,48 @@ const emit = defineEmits<{
 }>()
 
 const tagStore = useTagStore()
-const { url: thumbnailUrl, status, onLoad: handleImageLoad, onError: handleImageError, retry } = useThumbnail(computed(() => props.file), 'medium')
-const imageLoaded = computed(() => status.value === 'ready')
-const imageError = computed(() => status.value === 'error')
+const fileStore = useFileStore()
+
+// 刚被定位到的那一项（UI-07 的「定位」）闪一下；动画在 styles/cards.css
+const pulseId = inject(FILE_PULSE_KEY, null)
+const pulsing = computed(() => pulseId?.value === props.file.id)
+
+// 卡片上计数与色点用到的标签。媒体库与工作区分开浏览：工作区视角（含全局视图）
+// 不显示属于媒体库的标签（维度与取值），判定用 store 上缓存的 libraryTagIds，不在卡片里另建集合。
+// 媒体库网格用的是媒体卡片，这张卡片只在工作区视角出现；万一出现在媒体库视角就照原样显示。
+const shownTagIds = computed(() =>
+  fileStore.browseMode === 'library' ? props.file.tag_ids : tagStore.withoutLibraryTags(props.file.tag_ids)
+)
+
+// 只有图片和视频有画面；其他类型不登记可见路径，也不拼缩略图地址（登记了后端就会去排队生成）。
+// 取原比例规格：后端只等比缩放、不铺深色方形底，前端 object-fit: cover 填满封面框，没有黑边。
+// 与媒体卡片一样：已经显示过的缩略图在卡片重建（滚动回收、列数变化）时直接显示，不经过占位、也不淡入；
+// 列表刷新换成内容相同的新对象时不重新加载；文件内容变化换图时旧图垫底，新图解码完成后再淡入
 const hasThumbnail = computed(() => props.file.type === 'image' || props.file.type === 'video')
+const {
+  url: thumbnailUrl,
+  status,
+  onLoad,
+  onError: handleImageError,
+  retry,
+} = useThumbnail(computed(() => (hasThumbnail.value ? props.file : undefined)), GRID_COVER_SIZE)
+// 换图双缓冲：必须在 useThumbnail 之后调用，重建的卡片才能第一帧就直接显示
+const coverSwap = useCoverSwap(thumbnailUrl, status)
+const { staleUrl, instant: imageInstant } = coverSwap
+const imageLoaded = computed(() => hasThumbnail.value && coverSwap.shown.value)
+const imageError = computed(() => hasThumbnail.value && status.value === 'error')
 
-// 计算缩略图尺寸（预留）
-computed(() => {
-  if (props.size) {
-    return props.size - 16 // 减去 padding
-  }
-  return 200
-})
+function handleImageLoad(event: Event) {
+  onLoad(event)
+  coverSwap.present(event.target as HTMLImageElement)
+}
 
-// 卡片样式
-const cardStyle = computed(() => {
-  if (props.size) {
-    return {
-      width: `${props.size}px`,
-      maxWidth: `${props.size}px`
-    }
-  }
-  return {}
-})
-
-// 缩略图样式
-const thumbnailStyle = computed(() => {
-  if (props.size) {
-    const inner = props.size - 20 // 两侧 padding 各 10px
-    return { width: `${inner}px`, height: `${inner}px` }
-  }
-  return {}
-})
+// 卡片样式：宽度跟着卡片大小滑块；内边距与间隔取 cardLayout.ts 的常量，与行高计算同一来源
+const cardStyle = computed(() => ({
+  ...(props.size ? { width: `${props.size}px`, maxWidth: `${props.size}px` } : {}),
+  padding: `${CARD_PADDING}px`,
+  gap: `${CARD_GAP}px`,
+}))
 
 function formatSize(bytes: number): string {
   if (bytes === 0) return '0 B'
@@ -134,229 +150,41 @@ function getTagColor(tagId: number): string {
 </script>
 
 <style scoped>
+/* 通用外观（透明卡片、封面圆角与阴影、悬停上浮、选中底色、勾选角标）见 styles/cards.css，
+   这里只留文件卡片自己的排版 */
 .file-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
   width: 100%;
-  padding: 10px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--glass-border);
-  background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  cursor: pointer;
-  /* 只过渡视觉属性：transition: all 会把宽高也带上，拖动卡片大小滑块时卡片会滞后；
-     悬停/选中反馈也从 0.3s 收紧，跟手感更好 */
-  transition:
-    border-color var(--motion-fast) var(--ease-standard),
-    background-color var(--motion-base) var(--ease-standard),
-    box-shadow var(--motion-base) var(--ease-standard),
-    transform var(--motion-base) var(--ease-out);
-  box-sizing: border-box;
-  box-shadow: var(--shadow-sm);
 }
 
-.file-card:hover {
-  transform: none;
-  border-color: var(--color-accent);
-  box-shadow: var(--shadow-xl), var(--shadow-glow);
-}
-
-.file-card.selected {
-  border-color: var(--color-accent);
-  background: var(--color-accent-light);
-  box-shadow: var(--shadow-glow);
-  transform: none;
-}
-
-.file-card.selected .thumbnail {
-  box-shadow: inset 0 0 0 2px var(--color-accent);
-}
-
-.thumbnail {
+/* 方形封面框：边长 = 卡片宽 - 边框 2 - 内边距 * 2 */
+.cover {
+  width: 100%;
   aspect-ratio: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  align-self: center;
-  background: var(--color-bg-secondary);
-  border-radius: var(--radius-md);
-  overflow: hidden;
+}
+
+/* 文件名一行，超出省略；高度要与 cardLayout.ts 的 FILE_CARD_INFO_HEIGHT 对得上 */
+.card-title {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.card-meta .size {
   flex-shrink: 0;
-  /* 仅过渡选中描边；宽高由卡片大小滑块实时驱动，不参与过渡 */
-  transition: box-shadow var(--motion-base) var(--ease-standard);
 }
 
-.image-container {
-  width: 100%;
-  height: 100%;
-  position: relative;
-  display: flex;
+.tag-count {
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  background: transparent;
-}
-
-.image-placeholder {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(135deg, var(--color-bg-secondary) 0%, var(--color-bg-tertiary) 100%);
-  z-index: 1;
-  transition: opacity 0.3s ease;
-}
-
-.loading-spinner {
-  width: 24px;
-  height: 24px;
-  margin-top: 8px;
-  border: 2px solid rgba(99, 102, 241, 0.2);
-  border-top: 2px solid var(--color-accent);
-  border-radius: 50%;
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  0% { transform: rotate(0deg); }
-  100% { transform: rotate(360deg); }
-}
-
-.thumbnail img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  opacity: 0;
-  transition: opacity 0.4s ease, transform 0.3s ease;
-  z-index: 2;
-  image-rendering: -webkit-optimize-contrast;
-  image-rendering: crisp-edges;
-}
-
-.thumbnail img.image-loaded {
-  opacity: 1;
-}
-
-.thumbnail img.image-error {
-  opacity: 0;
-}
-
-.file-card:hover .thumbnail img.image-loaded {
-  transform: scale(1.05);
-}
-
-.image-container .image-loaded {
-  opacity: 1;
-}
-
-.image-container .image-loaded ~ .image-placeholder {
-  opacity: 0;
-  pointer-events: none;
-}
-
-.info {
-  margin-top: 10px;
-  min-height: 40px;
-}
-
-.name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-text-primary);
+  gap: 3px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  letter-spacing: -0.2px;
-}
-
-.meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--color-text-tertiary);
-  font-weight: 500;
-}
-
-.tags-indicator {
-  display: flex;
-  gap: 4px;
-  margin-top: 8px;
-  min-height: 8px;
-  align-items: center;
 }
 
 .tag-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
-  transition: transform 0.2s ease;
-}
-
-.file-card:hover .tag-dot {
-  transform: scale(1.2);
-}
-
-/* 选中动画 */
-@keyframes selectPulse {
-  0% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.4); }
-  70% { box-shadow: 0 0 0 10px rgba(99, 102, 241, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0); }
-}
-
-.file-card.selected {
-  animation: selectPulse 0.6s ease-out;
-}
-
-/* 右下角选择框 */
-.select-checkbox {
-  position: absolute;
-  bottom: 8px;
-  right: 8px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  border: 2px solid var(--color-border);
-  background: var(--color-bg-primary);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  opacity: 0;
-  transition: opacity 0.15s, background 0.15s, border-color 0.15s, transform 0.15s;
-  cursor: pointer;
-  z-index: 2;
-}
-
-.file-card:hover .select-checkbox,
-.file-card.selected .select-checkbox,
-.file-card.multi-select .select-checkbox {
-  opacity: 1;
-}
-
-.select-checkbox.checked {
-  background: var(--color-accent);
-  border-color: var(--color-accent);
-  color: #fff;
-  transform: scale(1.1);
-}
-
-.select-checkbox:hover {
-  border-color: var(--color-accent);
-  transform: scale(1.15);
-}
-
-.check-icon {
-  width: 12px;
-  height: 12px;
-  /* 勾选时对勾带轻微回弹弹出 */
-  animation: th-pop-in var(--motion-base) var(--ease-spring);
+  flex-shrink: 0;
 }
 </style>

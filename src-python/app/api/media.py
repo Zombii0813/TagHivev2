@@ -8,9 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 
 from .models import SearchQueryDTO
-from .routes import get_repo
+from .routes import _to_search_query, get_repo
 from .threaded import threaded
-from ..core.search import SearchQuery
 from ..db import Repo, get_session
 from ..db.models import File
 from ..utils.media_info import extract_media_info
@@ -28,8 +27,8 @@ class MediaScope(SearchQueryDTO):
 
 def _statement(repo: Repo, payload: MediaScope):
     """复用搜索条件，限制为媒体文件。"""
-    query = SearchQuery(**payload.model_dump(exclude={"direct_root", "offset", "limit"}))
-    statement = repo._search_statement(query).where(File.type.in_(("video", "audio")))
+    # 与文件搜索走同一个转换，媒体库的条件（tag_groups 等）在这里同样生效
+    statement = repo._search_statement(_to_search_query(payload)).where(File.type.in_(("video", "audio")))
     if payload.direct_root:
         statement = statement.where(File.parent_dir == Path(payload.direct_root).as_posix())
     return statement

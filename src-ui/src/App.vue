@@ -10,10 +10,12 @@ import { wsClient } from './api/websocket'
 import { useTagStore } from './stores/tags'
 import { useAppStore } from './stores/app'
 import { useFileStore } from './stores/files'
+import { useLibraryStore } from './stores/library'
 
 const appStore = useAppStore()
 const fileStore = useFileStore()
 const tagStore = useTagStore()
+const libraryStore = useLibraryStore()
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
 const changedPaths = new Set<string>()
 let refreshAll = false
@@ -25,17 +27,26 @@ const refresh = (event?: { path?: string; destination?: string }) => {
     refreshTimer = undefined
     const paths = refreshAll ? undefined : [...changedPaths]
     changedPaths.clear(); refreshAll = false
+    // 文件有增删改，媒体库的取值墙与计数随之过期；这里只作废缓存，
+    // 文件清单由下面的 refreshChangedPaths 按各标签页的范围刷新
+    libraryStore.invalidate()
     void fileStore.refreshChangedPaths(paths)
-    const root = appStore.currentWorkspace?.replace(/\\/g, '/').toLowerCase()
+    // 标签树跟着当前标签页：工作区视角只在这个工作区有变化时重取，
+    // 全局视图与媒体库视角（全部工作区的标签树）有变化就重取
+    const tagRoot = fileStore.tagRootOf()
+    const root = tagRoot?.replace(/\\/g, '/').toLowerCase()
     if (!paths || !root || paths.some(path => path.replace(/\\/g, '/').toLowerCase().startsWith(root + '/'))) {
-      void tagStore.loadTags(appStore.currentWorkspace || undefined)
+      void tagStore.loadTags(tagRoot)
     }
   }, 500)
 }
 const unsubscribe = [
   wsClient.on<{ path?: string; destination?: string }>('file_changed', refresh),
   wsClient.on<{ path?: string; destination?: string }>('file_deleted', refresh),
-  wsClient.on('connected', () => refresh()),
+  // 断线期间可能漏掉 libraries_changed：重连后把库清单重取一遍（清单还没取到时不动）
+  wsClient.on('connected', () => { refresh(); void libraryStore.refreshLibraries() }),
+  // 范围目录随目录的移动、删除被后端改写：重取库清单，停在媒体库里的标签页按新范围重载
+  wsClient.on('libraries_changed', () => { void libraryStore.refreshLibraries() }),
 ]
 watch(() => [...appStore.workspaces], paths => {
   wsClient.subscribeWorkspaces(paths)

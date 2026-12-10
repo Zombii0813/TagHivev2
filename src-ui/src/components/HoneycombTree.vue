@@ -197,7 +197,9 @@ import { folderApi } from '../api/folders'
 import { wsClient } from '../api/websocket'
 import { useAppStore } from '../stores/app'
 import { useFileStore } from '../stores/files'
-import { hasItemDrag, getItemDrag } from '../utils/dragItems'
+import { useLibraryStore } from '../stores/library'
+import { hasItemDrag, getItemDrag, itemDropEffect } from '../utils/dragItems'
+import { isPathWithin } from '../utils/libraryDisplay'
 import type { FolderNode } from '../types'
 
 // ─── Props & Emits ────────────────────────────────────────────
@@ -225,6 +227,7 @@ const emit = defineEmits<{
 
 const appStore = useAppStore()
 const fileStore = useFileStore()
+const libraryStore = useLibraryStore()
 
 // ─── 几何 ─────────────────────────────────────────────────────
 const R    = 45          // 六边形外接圆半径（+25%，原36）
@@ -808,7 +811,7 @@ async function loadWs(ws:string) {
     const res = await folderApi.getTree(ws)
     const root: FolderNode = {
       name:lastName(ws), path:ws,
-      file_count:res.root_file_count,
+      file_count:res.root_file_count, direct_file_count:res.root_file_count,
       children:res.folders, is_expanded:true,
     }
     wsTreeMap.value = new Map(wsTreeMap.value).set(ws, root)
@@ -915,7 +918,7 @@ function onNodeDragOver(node: HcNode, event: DragEvent) {
   if (leaveTimer) { clearTimeout(leaveTimer); leaveTimer = null }
   isExpanded.value = true
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = event.ctrlKey || event.metaKey ? 'copy' : 'move'
+    event.dataTransfer.dropEffect = itemDropEffect(event)
   }
 }
 
@@ -946,8 +949,13 @@ function openDeleteDlg() {
   if (!node) return
   const isRoot = isCtxNodeRoot.value
   const label = isRoot ? `工作区「${node.name}」及其所有内容` : `目录「${node.name}」及其所有内容`
+  // 范围落在这个目录里的媒体库：删除后这些范围会从库里去掉，事先说清楚
+  const scoped = libraryStore.allLibraries.filter(library => library.roots.some(root => isPathWithin(root, node.path)))
+  const note = scoped.length
+    ? `媒体库${scoped.map(library => `「${library.name}」`).join('、')}的范围在其中，删除后会从库的范围里去掉，媒体库本身保留。`
+    : ''
   ElMessageBox.confirm(
-    `确定要删除${label}吗？此操作不可恢复。`,
+    `确定要删除${label}吗？此操作不可恢复。${note}`,
     isRoot ? '删除工作区' : '删除目录',
     { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger' }
   ).then(() => confirmDelete()).catch(() => { unlockExpanded() })

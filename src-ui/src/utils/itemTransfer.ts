@@ -10,6 +10,9 @@ import { folderApi } from '../api/folders'
 import { writeErrorMessage } from '../api/client'
 import type { ItemDragState } from './dragItems'
 
+/** 从媒体库视角拖出的文件被要求复制时的提示 */
+export const NO_COPY_MESSAGE = '媒体库里的文件不能复制'
+
 /** 落点信息：目标目录及其所属工作区，copy 为真表示复制而非移动 */
 export interface TransferTarget {
   targetPath: string
@@ -32,6 +35,10 @@ export async function transferItems(
   target: TransferTarget
 ): Promise<boolean> {
   const { targetPath, targetWs, copy } = target
+  if (copy && drag.noCopy) {
+    ElMessage.warning(NO_COPY_MESSAGE)
+    return false
+  }
   try {
     if (drag.kind === 'file' && drag.fileIds?.length) {
       if (copy) {

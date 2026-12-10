@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from ..utils.thumbnail_render import fit_and_save
+from ..utils.thumbnail_render import (
+    FIT_SIZES,
+    SIZES,
+    fit_and_save,
+    normalize_size,
+    thumbnail_extension,
+)
 
 from ..utils.thumbnail_cache import thumbnail_identity, atomic_image_save
 
@@ -29,15 +35,10 @@ from ..utils.file_types import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
-# 缩略图配置 - 统一使用正方形尺寸，保持所有缩略图大小一致
+# 缩略图配置：方形规格铺在方形画布上，供详情预览、目录卡片、取值墙拼图、头像等使用；
+# 原比例规格（如 large-fit）边界相同但不铺底，供文件卡片与媒体卡片封面（前端 cover 填满并居中裁剪）
 DEFAULT_QUALITY = 85
-THUMBNAIL_SIZES = {
-    "xs": (80, 80),
-    "small": (120, 120),
-    "medium": (240, 240),
-    "large": (480, 480),
-    "xl": (800, 800),
-}
+THUMBNAIL_SIZES = {**SIZES, **FIT_SIZES}
 
 
 @dataclass
@@ -50,9 +51,19 @@ class ThumbnailService:
         self.thumbs_dir.mkdir(parents=True, exist_ok=True)
 
     def get_thumbnail_path(self, file_path: str, size: str = "medium") -> Path:
-        """获取缩略图路径"""
+        """获取缩略图缓存路径。
+
+        Args:
+            file_path: 原始文件路径。
+            size: 尺寸名称（方形或原比例规格），未知名称按 medium 处理。
+
+        Returns:
+            形如 ``{hash}_{size}.webp`` 的缓存路径，不同规格互不覆盖；不支持 WebP 时
+            方形规格为 ``.jpg``、原比例规格为 ``.png``。
+        """
+        size = normalize_size(size)
         file_hash = thumbnail_identity(file_path)
-        ext = "webp" if self._is_webp_supported() else "jpg"
+        ext = thumbnail_extension(size, self._is_webp_supported())
         return self.thumbs_dir / f"{file_hash}_{size}.{ext}"
 
     def generate_thumbnail(
@@ -65,12 +76,14 @@ class ThumbnailService:
 
         Args:
             file_path: 原始文件路径
-            size: 尺寸 (small, medium, large)
+            size: 尺寸名称：方形规格（xs/small/medium/large/xl）或原比例规格
+                （medium-fit、large-fit 等），未知名称按 medium 处理
             force: 强制重新生成
 
         Returns:
             缩略图 URL，失败返回 None
         """
+        size = normalize_size(size)
         thumb_path = self.get_thumbnail_path(file_path, size)
 
         # 检查是否已存在
@@ -105,7 +118,7 @@ class ThumbnailService:
         target: Path,
         size: str
     ) -> Optional[str]:
-        """生成图片缩略图 - 统一为正方形，保持清晰度"""
+        """生成图片缩略图（方形规格铺方形画布，原比例规格不铺底），保持清晰度"""
         try:
             with Image.open(source) as img:
                 return self._fit_and_save(img, target, size)
@@ -119,7 +132,7 @@ class ThumbnailService:
         target: Path,
         size: str
     ) -> Optional[str]:
-        """生成视频缩略图（使用 PyAV 在进程内解码首帧，无需系统 ffmpeg）- 统一为正方形"""
+        """生成视频缩略图（使用 PyAV 在进程内解码首帧，无需系统 ffmpeg），规格同图片缩略图"""
         try:
             frame = extract_video_frame(source)
             if frame is None:
@@ -136,14 +149,15 @@ class ThumbnailService:
         target: Path,
         size: str
     ) -> Optional[str]:
-        """将 PIL 图像拟合到正方形画布并保存为缩略图。
+        """按规格缩放 PIL 图像并保存为缩略图，图片与视频缩略图共用。
 
-        保持原始宽高比缩放，居中粘贴到黑色背景的正方形画布上，图片与视频缩略图共用。
+        保持原始宽高比缩放：方形规格居中粘贴到深色方形画布上；原比例规格不铺底，
+        只输出缩放后的画面。
 
         Args:
             img: 源 PIL 图像（图片文件或视频解码帧）。
             target: 缩略图输出路径。
-            size: 尺寸键（xs/small/medium/large/xl）。
+            size: 尺寸键（xs/small/medium/large/xl，或加 -fit 后缀的原比例规格）。
 
         Returns:
             缩略图 file:// URL，失败返回 None。

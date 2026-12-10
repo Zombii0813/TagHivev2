@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from ..services.thumbnail_service import get_thumbnail_service
+from ..utils.thumbnail_render import normalize_size
 from ..core.async_thumbnail import (
     get_async_thumbnail_generator,
     Priority,
@@ -17,6 +18,11 @@ from ..core.async_thumbnail import (
 )
 
 router = APIRouter(prefix="/api/thumbnails")
+
+# 各接口的 size 参数：方形规格 xs/small/medium/large/xl 铺在深色方形画布上；
+# 原比例规格 medium-fit / large-fit 等边界相同但不铺底（文件卡片与媒体卡片封面用 large-fit，
+# 前端 cover 填满并居中裁剪）；方形规格用于详情预览、目录卡片、取值墙拼图、头像等。
+# 未知尺寸名一律按 medium 处理，thumbnail_ready 事件与 X-Thumb-Size 回报规范化后的名字。
 
 # 1×1 透明 PNG，作为缓存未命中时的占位响应
 _PLACEHOLDER_PNG = bytes.fromhex(
@@ -44,12 +50,21 @@ def _placeholder_response(file_id: int, file_path: str, size: str) -> Response:
 @router.get("/by-path")
 @threaded
 def get_thumbnail_by_path(path: str, size: str = "medium"):
-    """按任意本地文件路径获取缩略图（用于 explorer 目录自定义封面）。
+    """按任意本地文件路径获取缩略图（用于 explorer 目录自定义封面、媒体卡片封面图）。
 
     与按 file_id 的端点不同，此处不要求文件已入库；缓存命中即返，
     未命中则同步生成（封面数量少，同步开销可接受）。
+
+    Args:
+        path: 本地文件路径。
+        size: 尺寸名称（方形或原比例规格，如 medium-fit）。
+
+    Returns:
+        缩略图文件响应。
     """
     from pathlib import Path as _Path
+
+    size = normalize_size(size)
 
     file_path = _Path(path)
     if not file_path.exists() or not file_path.is_file():
@@ -88,8 +103,19 @@ def get_thumbnail_stats():
 @router.get("/{file_id}")
 @threaded
 def get_thumbnail(file_id: int, size: str = "medium", async_mode: bool = False):
-    """获取文件缩略图（缓存命中即返；未命中异步生成 + 占位响应）"""
+    """获取文件缩略图（缓存命中即返；未命中异步生成 + 占位响应）。
+
+    Args:
+        file_id: 文件 ID。
+        size: 尺寸名称（方形或原比例规格，如 medium-fit）。
+        async_mode: 为 True 时只入队并返回排队状态。
+
+    Returns:
+        缩略图文件、透明占位或排队状态。
+    """
     from ..db import get_session, Repo
+
+    size = normalize_size(size)
 
     session = get_session()
     try:
@@ -134,10 +160,12 @@ def generate_thumbnail_async(file_id: int, size: str = "medium", priority: str =
 
     Args:
         file_id: 文件 ID
-        size: 缩略图尺寸
+        size: 缩略图尺寸（方形或原比例规格）
         priority: 优先级 (high, normal, low)
     """
     from ..db import get_session, Repo
+
+    size = normalize_size(size)
 
     session = get_session()
     try:
@@ -183,9 +211,11 @@ def generate_thumbnails_batch(file_ids: List[int], size: str = "medium"):
 
     Args:
         file_ids: 文件 ID 列表
-        size: 缩略图尺寸
+        size: 缩略图尺寸（方形或原比例规格）
     """
     from ..db import get_session, Repo
+
+    size = normalize_size(size)
 
     session = get_session()
     try:

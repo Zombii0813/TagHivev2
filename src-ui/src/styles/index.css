@@ -130,6 +130,27 @@ body.taghive-lasso-active * {
   min-width: unset;
 }
 
+/* UI-09-04 完整路径气泡：teleport 到 body，scoped 样式管不到弹层外壳。
+ * 内边距放在内容上，让内容铺满整个弹层：鼠标在弹层任何地方都算「在气泡上」，不会被误收起 */
+.detail-path-popover.el-popover.el-popper {
+  max-width: min(420px, calc(100vw - 32px));
+  min-width: 0;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.detail-path-popover .path-popover-body {
+  max-height: 40vh;
+  overflow: auto;
+  padding: 8px 10px;
+  color: var(--color-text-primary);
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+  outline: none;
+}
+
 .neon-text {
   text-shadow: 0 0 5px var(--color-accent),
                0 0 10px var(--color-accent);
@@ -173,25 +194,6 @@ body.taghive-lasso-active * {
 
 .card:hover {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-}
-
-/* 文件卡片 */
-.file-card {
-  @apply relative overflow-hidden cursor-pointer;
-  background: var(--color-bg-primary);
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  transition: all 0.2s ease;
-}
-
-.file-card:hover {
-  border-color: var(--color-accent);
-  box-shadow: 0 2px 12px rgba(64, 158, 255, 0.15);
-}
-
-.file-card.selected {
-  border-color: var(--color-accent);
-  background: rgba(64, 158, 255, 0.05);
 }
 
 /* 标签样式 */
@@ -272,21 +274,6 @@ body.taghive-lasso-active * {
   opacity: 0;
 }
 
-/* 文件卡片动画 */
-.file-card {
-  transition: all 0.2s ease;
-}
-
-.file-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 4px 12px rgba(64, 158, 255, 0.2);
-}
-
-.file-card.selected {
-  transform: translateY(-1px);
-  box-shadow: 0 2px 8px rgba(64, 158, 255, 0.3);
-}
-
 /* 虚拟滚动 */
 .vue-recycle-scroller {
   height: 100%;
@@ -365,10 +352,6 @@ body.taghive-lasso-active * {
     padding: 8px;
   }
   
-  .file-card {
-    padding: 8px;
-  }
-  
   .scroller-container {
     height: calc(100vh - var(--header-height) - 56px);
   }
@@ -384,11 +367,6 @@ body.taghive-lasso-active * {
   }
 }
 
-/* 密度与虚拟列表行高保持同步。 */
-.density-compact .file-list-item { height: 40px; padding-block: 3px; }
-.density-compact .file-card .info { margin-top: 4px; min-height: 32px; }
-.density-compact .file-card .tags-indicator { margin-top: 2px; min-height: 4px; }
-.density-compact .file-card { border-radius: 8px; box-shadow: none; }
 [role="option"]:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
 
 /* ===== 通用动效 =====
@@ -420,6 +398,21 @@ body.taghive-lasso-active * {
 .el-overlay.dialog-fade-leave-active .el-overlay-dialog,
 .el-overlay.fade-in-linear-leave-active .el-overlay-message-box {
   animation: th-dialog-out 180ms var(--ease-in) both;
+}
+
+/* 媒体库各组件里的原生按钮：去掉浏览器默认的边框、底色与字体，外观由各组件自己给。
+ * :where 不增加优先级，组件里任何一条类选择器都能覆盖；Element Plus 的按钮不受影响 */
+:where(.library-view, .library-panel, .library-dialog, .library-crumbs, .cond-chip, .value-picker, .library-meta-section, .batch-value-popover, .meta-value-popover, .library-batch-actions) button:where(:not(.el-button)) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+:where(.library-view, .library-panel, .library-dialog, .library-crumbs, .cond-chip, .value-picker, .library-meta-section, .batch-value-popover, .meta-value-popover, .library-batch-actions) button:where(:not(.el-button)):disabled {
+  cursor: default;
 }
 
 /* 主题切换：整页交叉淡化（由 utils/motion.ts 的 runViewTransition 触发） */

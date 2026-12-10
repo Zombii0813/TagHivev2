@@ -10,8 +10,9 @@
         >
           {{ isManageMode ? '完成' : '管理' }}
         </el-button>
+        <!-- 媒体库视角不提供「新建」：取值从维度的右键菜单「新建取值」创建，维度在媒体库设置里添加 -->
         <el-button
-          v-if="!isManageMode"
+          v-if="!isManageMode && !inLibrary"
           type="primary"
           size="small"
           :icon="Plus"
@@ -33,8 +34,9 @@
       />
     </div>
 
-    <!-- 标签层级过滤模式切换：含子标签 vs 仅本标签 -->
-    <div v-if="!isManageMode" class="tag-filter-mode">
+    <!-- 标签层级过滤模式切换：含子标签 vs 仅本标签。
+         媒体库视角下按取值筛选只在交叉筛选条里进行，标签树点击不筛选，这一行用不上 -->
+    <div v-if="!isManageMode && fileStore.browseMode !== 'library'" class="tag-filter-mode">
       <el-radio-group
         :model-value="tagStore.tagFilterMode"
         size="small"
@@ -60,8 +62,8 @@
     <div v-if="isManageMode" class="manage-hint">
       <div class="manage-hint-row">
         <span class="manage-hint-text">
-          {{ manageSelectedIds.size > 0
-            ? `已选 ${manageSelectedIds.size} 项`
+          {{ manageScopedIds.length > 0
+            ? `已选 ${manageScopedIds.length} 项`
             : '请选择标签' }}
         </span>
         <div class="manage-hint-actions">
@@ -77,7 +79,7 @@
             size="small"
             type="danger"
             :icon="Delete"
-            :disabled="manageSelectedIds.size === 0"
+            :disabled="manageScopedIds.length === 0"
             @click="confirmBatchDeleteTags"
           >
             批量删除
@@ -96,16 +98,18 @@
         <div
           class="tag-item"
           :class="{
-            selected: !isManageMode && tagStore.isTagActive(node.tag.id),
-            'selected-direct': !isManageMode && tagStore.selectedTagIds.has(node.tag.id),
+            selected: !isManageMode && isTagLit(node.tag.id),
+            'selected-direct': !isManageMode && isTagLitDirect(node.tag.id),
             'manage-dragging': isManageMode && manageDragState.sourceId === node.tag.id,
             'manage-item': isManageMode,
             'manage-checked': isManageMode && manageSelectedIds.has(node.tag.id),
+            'library-passive': !isManageMode && inLibrary && !clickTogglesRow(node),
           }"
           :style="{ ...getTagItemStyle(node.tag, index), paddingLeft: `${10 + node.depth * 16}px` }"
           :data-tag-id="node.tag.id"
-          :draggable="!isManageMode"
-          @click="handleTagItemClick(node.tag.id, $event)"
+          :title="rowHint(node)"
+          :draggable="!isManageMode && !isFacetTag(node.tag)"
+          @click="handleTagItemClick(node, $event)"
           @contextmenu.prevent="!isManageMode && handleContextMenu(node.tag, $event)"
           @dragstart="!isManageMode && handleTagDragStart(node.tag.id, $event)"
           @dragend="!isManageMode && clearTagDragState()"
@@ -123,24 +127,41 @@
             @change="toggleManageSelected(node.tag.id, $event)"
             @click.stop
           />
-          <!-- 展开/折叠按钮（有子标签时显示） -->
+          <!-- 展开/折叠按钮（有子标签时显示）。管理模式下只有维度保留箭头：
+               维度默认折叠，否则取值在管理模式里够不着。
+               折叠着的维度里有选中的标签时，箭头用标签色填充，悬停提示写个数 -->
           <span
-            v-if="node.children.length > 0 && !isManageMode"
+            v-if="node.children.length > 0 && (!isManageMode || isFacetTag(node.tag))"
             class="tag-expand-btn"
-            @click.stop="tagStore.toggleExpand(node.tag.id)"
+            :class="{ 'has-lit-inside': hiddenLitCounts.has(node.tag.id) }"
+            :title="expandHint(node.tag)"
+            @click.stop="toggleRowExpand(node.tag)"
           >
             <!-- 单个箭头按展开状态旋转，代替两个图标互相替换 -->
-            <el-icon :size="10" class="tag-expand-icon" :class="{ expanded: tagStore.expandedTagIds.has(node.tag.id) }">
+            <el-icon :size="10" class="tag-expand-icon" :class="{ expanded: isRowExpanded(node.tag) }">
               <ArrowRight />
             </el-icon>
           </span>
-          <span v-else-if="!isManageMode && node.depth > 0" class="tag-child-indent"></span>
-          <span v-if="node.tag.icon" class="tag-icon">{{ node.tag.icon }}</span>
+          <!-- 还没有取值的维度也留出箭头位置，与其他维度对齐（管理模式下维度同样保留箭头列） -->
+          <span v-else-if="isFacetTag(node.tag) || (!isManageMode && node.depth > 0)" class="tag-child-indent"></span>
+          <!-- 维度一律用统一的维度图标（维度颜色着色），不看标签自己设的图标，也不分人物或分类；
+               取值与普通标签照旧显示自己的图标或色点 -->
+          <FacetIcon v-if="isFacetTag(node.tag)" class="tag-facet-icon" :color="node.tag.color" :size="15" />
+          <span v-else-if="node.tag.icon" class="tag-icon">{{ node.tag.icon }}</span>
           <span v-else class="tag-dot" :style="{ backgroundColor: node.tag.color }"></span>
           <span class="tag-name">{{ node.tag.name }}</span>
-          <span class="tag-count">{{ node.tag.file_count }}</span>
+          <!-- 维度图标不分取值能否交叉，区别只写在徽标的悬停提示里 -->
+          <span
+            v-if="node.tag.facet_kind"
+            class="facet-badge"
+            :title="(node.tag.facet_kind === 'person' ? '人物维度：媒体库里用头像墙浏览' : '分类维度：媒体库里用封面拼图墙浏览')
+              + (node.tag.facet_multi === false ? '；取值不可交叉，一个文件只有一个' : '；取值可交叉')"
+          >维度</span>
+          <span v-if="rowCount(node) !== null" class="tag-count">{{ rowCount(node) }}</span>
         </div>
       </template>
+      <!-- 列表为空时的一行说明：检索无命中、媒体库还没有维度、工作区还没有标签 -->
+      <div v-if="emptyHint" class="tag-list-empty">{{ emptyHint }}</div>
     </div>
 
     <!-- 新建标签对话框 -->
@@ -203,11 +224,17 @@
             placeholder="可选描述"
           />
         </el-form-item>
-        <el-form-item label="父标签">
-          <el-select v-model="newTag.parentId" placeholder="无（顶级标签）" clearable style="width:100%">
-            <el-option :value="null" label="无（顶级标签）" />
+        <!-- 媒体库视角下只能在本库的维度下新建取值：不提供「无（顶级标签）」，也不能清空 -->
+        <el-form-item :label="inLibrary ? '所属维度' : '父标签'">
+          <el-select
+            v-model="newTag.parentId"
+            :placeholder="inLibrary ? '选择一个维度' : '无（顶级标签）'"
+            :clearable="!inLibrary"
+            style="width:100%"
+          >
+            <el-option v-if="!inLibrary" :value="null" label="无（顶级标签）" />
             <el-option
-              v-for="t in tagStore.tags.filter(t => t.id !== 0)"
+              v-for="t in createParentOptions"
               :key="t.id"
               :value="t.id"
               :label="t.name"
@@ -228,19 +255,34 @@
       virtual-triggering
       trigger="contextmenu"
       placement="bottom-start"
-      :width="140"
+      :width="156"
       popper-class="context-menu-popover"
       @update:visible="onContextMenuVisibleChange"
     >
       <div class="context-menu">
-        <div class="context-menu-item" @click="createChildTag">
+        <!-- 维度下只有一层取值：取值下面不能再建子标签；维度上「创建子标签」就是新建取值 -->
+        <div v-if="!selectedIsValue" class="context-menu-item" @click="createChildTag">
           <el-icon><Plus /></el-icon>
-          <span>创建子标签</span>
+          <span>{{ isFacetTag(selectedTag) ? '新建取值' : '创建子标签' }}</span>
         </div>
         <div class="context-menu-item" @click="editTag">
           <el-icon><Edit /></el-icon>
           <span>编辑标签</span>
         </div>
+        <!-- 浏览维度只能是顶级标签：媒体库按它的直接子标签（取值）来逛。
+             新设的维度一律建成分类，不再让用户在人物与分类之间选；已有的人物维度照旧保留 -->
+        <template v-if="selectedTag && selectedTag.parent_id == null">
+          <div class="context-menu-divider" />
+          <div v-if="!selectedTag.facet_kind" class="context-menu-item" @click="setFacetKind('category')">
+            <el-icon><Files /></el-icon>
+            <span>设为浏览维度</span>
+          </div>
+          <div v-else class="context-menu-item" @click="setFacetKind(null)">
+            <el-icon><CircleClose /></el-icon>
+            <span>取消浏览维度</span>
+          </div>
+          <div class="context-menu-divider" />
+        </template>
         <div class="context-menu-item delete" @click="confirmDeleteTag">
           <el-icon><Delete /></el-icon>
           <span>删除标签</span>
@@ -257,19 +299,31 @@
       :modal-class="'tag-dialog-modal'"
       @open="emojiPickerVisible = false; removeEmojiPickerCloseHandler()"
     >
-      <!-- 图标选择器（顶部居中） -->
+      <!-- 图标选择器（顶部居中）。浏览维度不选图标：标签树里维度一律显示统一的维度图标，
+           选了 emoji 也不会显示，所以这里只展示那个图标，不可点 -->
       <div class="dialog-icon-section">
         <div
-          ref="editIconBtnRef"
-          class="dialog-icon-btn"
-          :style="editingTag.icon ? { borderColor: editingTag.color, background: editingTag.color + '18' } : { borderColor: editingTag.color }"
-          @click="toggleEmojiPicker('edit')"
+          v-if="editingIsFacet"
+          class="dialog-icon-btn facet-locked"
+          :style="{ borderColor: editingTag.color }"
+          title="浏览维度统一使用维度图标，不能单独设置"
         >
-          <span v-if="editingTag.icon" class="dialog-icon-emoji">{{ editingTag.icon }}</span>
-          <span v-else class="dialog-icon-dot" :style="{ backgroundColor: editingTag.color }"></span>
-          <span class="dialog-icon-hint">点击选择图标</span>
+          <FacetIcon :color="editingTag.color" :size="28" />
+          <span class="dialog-icon-hint">维度统一图标</span>
         </div>
-        <span v-if="editingTag.icon" class="dialog-icon-clear" @click.stop="editingTag.icon = ''">移除图标</span>
+        <template v-else>
+          <div
+            ref="editIconBtnRef"
+            class="dialog-icon-btn"
+            :style="editingTag.icon ? { borderColor: editingTag.color, background: editingTag.color + '18' } : { borderColor: editingTag.color }"
+            @click="toggleEmojiPicker('edit')"
+          >
+            <span v-if="editingTag.icon" class="dialog-icon-emoji">{{ editingTag.icon }}</span>
+            <span v-else class="dialog-icon-dot" :style="{ backgroundColor: editingTag.color }"></span>
+            <span class="dialog-icon-hint">点击选择图标</span>
+          </div>
+          <span v-if="editingTag.icon" class="dialog-icon-clear" @click.stop="editingTag.icon = ''">移除图标</span>
+        </template>
       </div>
 
       <el-form :model="editingTag" label-position="top">
@@ -312,7 +366,7 @@
           <el-select v-model="editingTag.parent_id" placeholder="无（顶级标签）" clearable style="width:100%">
             <el-option :value="null" label="无（顶级标签）" />
             <el-option
-              v-for="t in tagStore.tags.filter(t => t.id !== editingTag.id && !tagStore.getDescendantIds(editingTag.id).includes(t.id))"
+              v-for="t in editParentOptions"
               :key="t.id"
               :value="t.id"
               :label="t.name"
@@ -360,18 +414,76 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
-import { Plus, Close, Edit, Delete, ArrowRight, Search } from '@element-plus/icons-vue'
+import { Plus, Close, Edit, Delete, ArrowRight, Search, Files, CircleClose } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { useTagStore } from '../stores/tags'
+import { countDescendants, flattenTree, isBelowFacet, isFacetTag, useTagStore } from '../stores/tags'
+import type { TagTreeNode } from '../stores/tags'
+import { useVisibleTagTree } from '../composables/useVisibleTagTree'
 import { useFileStore } from '../stores/files'
 import { useAppStore } from '../stores/app'
-import type { Tag } from '../types'
+import { useLibraryStore } from '../stores/library'
+import { isTagLitInLibrary } from '../stores/browserTabs'
+import type { FacetKind, Tag } from '../types'
 import { setTagDragData, clearTagDragState, isTagDragInProgress } from '../utils/drag'
 import { pickDistinctColor, PRESET_COLORS } from '../utils/color'
+import FacetIcon from '../components/library/FacetIcon.vue'
 
 const tagStore = useTagStore()
 const fileStore = useFileStore()
 const appStore = useAppStore()
+const libraryStore = useLibraryStore()
+
+// 面板列的是「可见标签树」：工作区视角（含全局视图）是去掉浏览维度及其取值的标签树，
+// 媒体库视角只有当前库的维度与它们下面的取值。
+// 列表、检索、管理模式的全选与拖拽排序、新建与编辑弹窗的父标签选项都以它为准；
+// tagStore 里的标签始终是完整的
+const { inLibrary, libraryFacets, visibleTree, visibleTagIds } = useVisibleTagTree()
+
+// 标签名在「同一个父标签下」唯一，不同父标签下可以同名（如导演与演员下各有一个周星驰）
+const SIBLING_CONFLICT = '同级已存在同名标签'
+
+/**
+ * 标签行是否高亮。
+ *
+ * 媒体库里高亮的是当前标签页在库里的位置：正在看的取值、附加条件、
+ * 停在取值墙上时的那个维度（只作指示，点标签树不改变位置）；其余模式下是标签面板的多选过滤。
+ *
+ * @param tagId 标签 id
+ * @returns 是否高亮
+ */
+function isTagLit(tagId: number): boolean {
+  if (fileStore.browseMode !== 'library') return tagStore.isTagActive(tagId)
+  return isTagLitInLibrary(fileStore.activeTab.library, tagId)
+}
+
+/**
+ * 标签行是否为「直接选中」：媒体库里点亮的是标签页当前在库里的位置与附加条件（只作指示），
+ * 一律按直接选中画；其余模式下是标签面板里直接点选的
+ */
+function isTagLitDirect(tagId: number): boolean {
+  return fileStore.browseMode === 'library' ? isTagLit(tagId) : tagStore.selectedTagIds.has(tagId)
+}
+
+/**
+ * 标签行右侧的文件数。
+ *
+ * 工作区视角是标签自己的关联数。媒体库视角只算这个库里的条目：标签树里的 file_count 是全部工作区、
+ * 全部类型的关联数，会把库没有收录的类型与范围外的文件算进去，所以取值行改用整库计数
+ * （后端按库的范围与收录类型算，含取值的后代）；维度行与取值下面的深层标签没有对应的库内计数，不显示；
+ * 整库计数还没取到时也不显示，不退回全局的数。
+ *
+ * @param node 这一行的节点
+ * @returns 要显示的数；不显示时为 null
+ */
+function rowCount(node: TagTreeNode): number | null {
+  if (!inLibrary.value) return node.tag.file_count
+  const facetId = node.tag.parent_id
+  const facet = facetId != null ? tagStore.tagMap.get(facetId) : undefined
+  if (!facet || !isFacetTag(facet)) return null
+  const overview = libraryStore.overviewOf(fileStore.currentLibrary?.id)
+  if (!overview) return null
+  return overview.facets[facet.id]?.[node.tag.id] ?? 0
+}
 
 function validateColor(obj: Record<string, any>, key: string) {
   const val: string = (obj[key] || '').trim()
@@ -395,7 +507,17 @@ const newTag = ref({
   parentId: null as number | null,
 })
 
-// 打开新建对话框前，挑一个与现有标签不撞色的默认颜色，提升区分度
+// 媒体库视角下的两句提示：当前库还没有维度时标签树的空状态；
+// 新建时没选本库的维度（顶级标签在那里是全局普通标签，建完就不在面板里了）
+const LIBRARY_NO_FACETS = '这个媒体库还没有浏览维度，可以在媒体库设置里添加'
+const LIBRARY_PARENT_REQUIRED = '媒体库里只能在本库的维度下新建取值；新建维度请到媒体库设置里添加'
+
+/**
+ * 点「新建」：打开新建对话框，挑一个与现有标签不撞色的默认颜色，提升区分度。
+ *
+ * 「新建」按钮只在工作区视角出现，默认建顶级标签；媒体库视角下新建取值走维度的右键菜单
+ * （见 createChildTag）。
+ */
 function openCreateDialog() {
   const used = tagStore.tags.map(t => t.color).filter((c): c is string => !!c)
   newTag.value = {
@@ -418,6 +540,8 @@ const editingTag = ref<Tag & { description?: string }>({
   created_at: '',
   file_count: 0,
 })
+/** 正在编辑的是浏览维度：图标区只展示统一的维度图标，不提供 emoji 选择 */
+const editingIsFacet = computed(() => isFacetTag(editingTag.value))
 
 // Emoji 选择器状态
 const emojiPickerVisible = ref(false)
@@ -606,6 +730,41 @@ function selectEmoji(emoji: string) {
 const contextMenuVisible = ref(false)
 const contextMenuTrigger = ref<HTMLElement>()
 const selectedTag = ref<Tag | null>(null)
+
+/** 右键的标签在不在维度下面（取值，或历史数据里更深的标签）：这些标签下面不能再建子标签 */
+const selectedIsValue = computed(() => isBelowFacet(selectedTag.value, tagStore.tagMap))
+
+/**
+ * 新建标签时可选的父标签。
+ *
+ * 媒体库视角下只有当前库的维度（新建的是取值），按库里的维度顺序；
+ * 工作区视角下是工作区看得到的标签，浏览维度及其取值都不在其中
+ */
+const createParentOptions = computed(() =>
+  inLibrary.value
+    ? libraryFacets.value
+    : tagStore.workspaceTags.filter(t => t.id !== 0)
+)
+
+/**
+ * 编辑标签时可选的父标签：不能是自己或自己的后代；维度下面的标签不能当父标签
+ * （当前选中的除外：历史数据里挂在取值下面的标签，编辑时照样要显示原来的父标签）；
+ * 带着子标签的标签不能挪到维度下面（那样维度下就不止一层了）；
+ * 候选只在面板可见范围里找（当前的父标签照样保留）：工作区视角不含浏览维度及其取值，
+ * 媒体库视角只有当前库的维度与取值
+ */
+const editParentOptions = computed(() => {
+  const id = editingTag.value.id
+  const descendants = new Set(tagStore.getDescendantIds(id))
+  const hasChildren = descendants.size > 0
+  return tagStore.tags.filter(t =>
+    t.id !== id
+    && !descendants.has(t.id)
+    && (t.id === editingTag.value.parent_id || !isBelowFacet(t, tagStore.tagMap))
+    && !(hasChildren && isFacetTag(t))
+    && (t.id === editingTag.value.parent_id || visibleTagIds.value.has(t.id))
+  )
+})
 const tagListRef = ref<HTMLElement | null>(null)
 
 // 管理模式
@@ -613,10 +772,28 @@ const isManageMode = ref(false)
 // 管理模式下批量选中的标签 id（与过滤态 selectedTagIds 完全独立，避免互相污染）
 const manageSelectedIds = ref<Set<number>>(new Set())
 
+/**
+ * 管理模式下实际生效的选择：勾选的标签里仍在面板可见范围内的那些。
+ * 计数、全选状态与批量删除都只认它，范围之外的标签不会被牵连删除
+ * （工作区视角下浏览维度及其取值不在范围内，媒体库视角下别的库与各工作区的标签不在范围内）
+ */
+const manageScopedIds = computed(() =>
+  [...manageSelectedIds.value].filter(id => visibleTagIds.value.has(id))
+)
+
+/** 可见范围内的标签是否已全部勾选（含收起的标签下面没有列出的那些） */
 const allManageSelected = computed(() => {
-  const total = tagStore.tags.length
-  return total > 0 && manageSelectedIds.value.size === total
+  const total = visibleTagIds.value.size
+  return total > 0 && manageScopedIds.value.length === total
 })
+
+// 视角或当前媒体库变了，面板列的是另一批标签：勾选的是上一个范围里的，不带过去。
+// 同步执行，切换后立刻读到的就是清空后的选择
+watch(
+  () => (inLibrary.value ? `library:${fileStore.currentLibrary?.id ?? ''}` : 'workspace'),
+  () => { manageSelectedIds.value = new Set() },
+  { flush: 'sync' }
+)
 
 function toggleManageSelected(tagId: number, val: boolean | string | number) {
   const next = new Set(manageSelectedIds.value)
@@ -625,16 +802,26 @@ function toggleManageSelected(tagId: number, val: boolean | string | number) {
   manageSelectedIds.value = next
 }
 
+/**
+ * 全选 / 取消全选：只针对面板可见范围内的标签，收起的标签下面没有列出的也算在内。
+ * 工作区视角下不含浏览维度及其取值；媒体库视角下是当前库的维度与取值
+ */
 function toggleManageSelectAll() {
   if (allManageSelected.value) {
     manageSelectedIds.value = new Set()
   } else {
-    manageSelectedIds.value = new Set(tagStore.tags.map(t => t.id))
+    manageSelectedIds.value = new Set(visibleTagIds.value)
   }
 }
 
-// 管理模式下点击行（除拖拽柄）切换勾选；非管理模式走原有过滤逻辑
-function handleTagItemClick(tagId: number, event: MouseEvent) {
+/**
+ * 点一行：管理模式下（除拖拽柄）切换勾选；非管理模式交给 handleTagClick。
+ *
+ * @param node 这一行的节点
+ * @param event 点击事件
+ */
+function handleTagItemClick(node: TagTreeNode, event: MouseEvent) {
+  const tagId = node.tag.id
   if (isManageMode.value) {
     // 拖拽柄自身上的 click 已 stop，但拖拽抬手时浏览器派发的 click 仍会命中行——
     // 通过 didDragInManage 标志屏蔽，避免拖拽完成后误切勾选。
@@ -647,11 +834,13 @@ function handleTagItemClick(tagId: number, event: MouseEvent) {
     toggleManageSelected(tagId, !manageSelectedIds.value.has(tagId))
     return
   }
-  handleTagClick(tagId, event)
+  handleTagClick(node, event)
 }
 
 async function confirmBatchDeleteTags() {
-  const ids = Array.from(manageSelectedIds.value)
+  // 只删可见范围内的勾选项：工作区视角下浏览维度及其取值不在其中，
+  // 媒体库视角下别的库与各工作区的标签不在其中
+  const ids = [...manageScopedIds.value]
   if (!ids.length) return
 
   // 仅删除勾选项；未勾选的子标签 parent_id 升级到"最近的未被勾选祖先"，
@@ -677,11 +866,16 @@ async function confirmBatchDeleteTags() {
     }
   }
 
+  // 全选会选中收起的标签（如媒体库里收起的维度）下面看不见的标签，删除前写明有多少个当前没有列出
+  const shown = new Set(displayTagList.value.map(node => node.tag.id))
+  const hidden = ids.filter(id => !shown.has(id)).length
+
   try {
     await ElMessageBox.confirm(
-      reparentMap.size > 0
+      (reparentMap.size > 0
         ? `将删除选中的 ${ids.length} 个标签。其下未勾选的 ${reparentMap.size} 个子标签将层级提升一层（不被删除）。`
-        : `将删除选中的 ${ids.length} 个标签。`,
+        : `将删除选中的 ${ids.length} 个标签。`)
+        + (hidden > 0 ? `选中的标签里有 ${hidden} 个在收起的标签下面，当前没有列出。` : ''),
       '批量删除标签',
       {
         confirmButtonText: '删除',
@@ -694,8 +888,13 @@ async function confirmBatchDeleteTags() {
   }
 
   let failed = 0
-  try { await tagStore.deleteMany(ids, 'promote') }
-  catch (error) { failed = ids.length; console.error(error) }
+  try { notifyRenamed(await tagStore.deleteMany(ids, 'promote')) }
+  catch (error) {
+    failed = ids.length
+    console.error(error)
+    const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+    if (typeof detail === 'string') ElMessage.error(detail)
+  }
 
   // 清理过滤态中残留的引用
   for (const id of ids) {
@@ -712,36 +911,33 @@ async function confirmBatchDeleteTags() {
 
 // 标签检索
 const searchQuery = ref('')
+/** 是否正在按关键字检索（管理模式下没有检索） */
+const isSearching = computed(() => !isManageMode.value && !!searchQuery.value.trim())
 
-/** 检索时的展示列表：
- * - 无关键字：直接走 store 的 flatTagList（受用户折叠状态影响）
+/**
+ * 面板实际列出的行。以可见标签树（visibleTree）为准：
+ * - 无关键字或管理模式：按折叠状态平铺可见树（工作区视角里没有浏览维度及其取值）
  * - 有关键字：保留命中节点 + 其祖先链 + 其整棵后代子树，强制展开（不修改 store 折叠状态），
- *   命中后用户能看到层级位置，并继续向下查看子分类。
+ *   命中后用户能看到层级位置，并继续向下查看子分类；可见树之外的标签搜不出来
  */
-const displayTagList = computed(() => {
+const displayTagList = computed<TagTreeNode[]>(() => {
   const keyword = searchQuery.value.trim().toLowerCase()
   if (!keyword || isManageMode.value) {
-    return tagStore.flatTagList
+    return flattenTree(visibleTree.value, tagStore.expandedTagIds)
   }
 
-  const tree = tagStore.tagTree
-  const matchedSelfIds = new Set<number>()
+  const tree = visibleTree.value
   const visibleIds = new Set<number>()
 
-  // 一次 DFS：标记直接命中的节点，并把其整棵子树加入可见集
-  const collectSubtree = (node: import('../stores/tags').TagTreeNode) => {
+  // 一次 DFS：直接命中的节点连同祖先链与整棵子树加入可见集
+  const collectSubtree = (node: TagTreeNode) => {
     visibleIds.add(node.tag.id)
     for (const child of node.children) collectSubtree(child)
   }
 
-  const walk = (
-    nodes: import('../stores/tags').TagTreeNode[],
-    ancestors: number[],
-  ) => {
+  const walk = (nodes: TagTreeNode[], ancestors: number[]) => {
     for (const node of nodes) {
-      const hit = node.tag.name.toLowerCase().includes(keyword)
-      if (hit) {
-        matchedSelfIds.add(node.tag.id)
+      if (node.tag.name.toLowerCase().includes(keyword)) {
         ancestors.forEach(id => visibleIds.add(id))
         collectSubtree(node)
       }
@@ -750,9 +946,9 @@ const displayTagList = computed(() => {
   }
   walk(tree, [])
 
-  // 第二次按 tagTree 顺序产出扁平列表，仅保留 visibleIds 中的节点
-  const result: import('../stores/tags').TagTreeNode[] = []
-  const flatten = (nodes: import('../stores/tags').TagTreeNode[]) => {
+  // 第二次按树的顺序产出扁平列表，仅保留 visibleIds 中的节点
+  const result: TagTreeNode[] = []
+  const flatten = (nodes: TagTreeNode[]) => {
     for (const node of nodes) {
       if (visibleIds.has(node.tag.id)) {
         result.push(node)
@@ -763,6 +959,112 @@ const displayTagList = computed(() => {
   flatten(tree)
   return result
 })
+
+/**
+ * 列表为空时的一行说明；不需要说明时为空串。
+ *
+ * 媒体库视角下当前库没有维度时指向媒体库设置（那里没有「新建」按钮，维度在设置里添加）；
+ * 当前库未知（库清单还没到、库刚被删）时不写，等它就位。
+ * 工作区视角下列表为空就是工作区看得到的标签一个都没有（浏览维度及其取值不算）。
+ */
+const emptyHint = computed(() => {
+  if (tagStore.isLoading || displayTagList.value.length) return ''
+  if (isSearching.value) return '没有匹配的标签'
+  if (inLibrary.value) return fileStore.currentLibrary ? LIBRARY_NO_FACETS : ''
+  return isManageMode.value ? '' : '还没有标签'
+})
+
+/**
+ * 这一行的箭头是否画成展开。
+ *
+ * 检索时列表不看折叠状态，列出来的维度下面一定带着取值（自己命中带整棵子树，
+ * 否则是命中取值的祖先），箭头跟着画成展开。
+ *
+ * @param tag 这一行的标签
+ * @returns 画成展开时为真
+ */
+function isRowExpanded(tag: Tag): boolean {
+  return tagStore.expandedTagIds.has(tag.id) || (isSearching.value && isFacetTag(tag))
+}
+
+/**
+ * 点这一行的展开箭头。检索时维度是被强制展开的，点箭头不改记住的折叠状态。
+ *
+ * @param tag 这一行的标签
+ */
+function toggleRowExpand(tag: Tag) {
+  if (isSearching.value && isFacetTag(tag)) return
+  tagStore.toggleExpand(tag.id)
+}
+
+/**
+ * 维度 id → 它下面亮着但当前没有列出来的标签数，用来给维度行的箭头上色；管理模式下不提示。
+ *
+ * 只在媒体库视角下有：工作区视角不列浏览维度。亮着的是标签页在库里的位置与附加条件。
+ */
+const hiddenLitCounts = computed(() => {
+  const counts = new Map<number, number>()
+  if (isManageMode.value || !inLibrary.value) return counts
+  const shown = new Set(displayTagList.value.map(node => node.tag.id))
+  for (const node of visibleTree.value) {
+    if (!isFacetTag(node.tag) || !shown.has(node.tag.id)) continue
+    const count = countDescendants(node, id => !shown.has(id) && isTagLit(id))
+    if (count > 0) counts.set(node.tag.id, count)
+  }
+  return counts
+})
+
+/**
+ * 媒体库视角下点这一行能否展开或收起它：只有带取值的维度行可以。
+ *
+ * 检索时维度是被强制展开的（点击不改变任何状态），这时也按不能点处理，
+ * 光标、悬停提示与实际行为保持一致。
+ *
+ * @param node 这一行的节点
+ * @returns 点击会展开或收起这一行时为真
+ */
+function clickTogglesRow(node: TagTreeNode): boolean {
+  return inLibrary.value
+    && !isSearching.value
+    && isFacetTag(node.tag)
+    && node.children.length > 0
+}
+
+/**
+ * 标签行的悬停提示，只在媒体库视角下给：那里点标签树不改变文件浏览区，写明能做什么。
+ *
+ * 维度行点击展开或收起（检索时不行）、右键新建取值；取值行可以拖到媒体卡片上加给文件。
+ * 按取值筛选文件在文件区里的交叉筛选条里进行。
+ *
+ * @param node 这一行的节点
+ * @returns 提示文字；不需要提示时为 undefined
+ */
+function rowHint(node: TagTreeNode): string | undefined {
+  if (isManageMode.value || !inLibrary.value) return undefined
+  if (isFacetTag(node.tag)) {
+    return clickTogglesRow(node)
+      ? '点击展开或收起；右键可新建取值。按取值筛选文件请用文件区里的交叉筛选条'
+      : '右键可新建取值'
+  }
+  return '可拖到媒体卡片上加给文件；右键编辑或删除'
+}
+
+/**
+ * 维度行箭头的悬停提示：下面有亮着但没列出来的标签时写个数。
+ *
+ * 只有点箭头真能把它们展开时才写「点击展开查看」：检索时维度是被强制展开的（点箭头不生效），
+ * 维度已经展开时没列出来的标签在某个收起的取值下面（点箭头是收起维度）。
+ *
+ * @param tag 这一行的标签
+ * @returns 提示文字；没有要提示的为 undefined
+ */
+function expandHint(tag: Tag): string | undefined {
+  const count = hiddenLitCounts.value.get(tag.id)
+  if (!count) return undefined
+  return isRowExpanded(tag)
+    ? `里面有 ${count} 个已选中的标签没有列出`
+    : `里面有 ${count} 个已选中的标签，点击展开查看`
+}
 
 // 管理模式下的拖拽状态（pointer events 驱动）
 interface ManageDragState {
@@ -844,7 +1146,8 @@ function handleManagePointerDown(tagId: number, event: PointerEvent) {
   if (!isManageMode.value) return
   event.preventDefault()
 
-  const tags = tagStore.flatTagList
+  // 下标必须与实际渲染的 .tag-item 一一对应：用面板列出的行，不用 store 的整棵树
+  const tags = displayTagList.value
   const sourceIndex = tags.findIndex(n => n.tag.id === tagId)
   if (sourceIndex === -1) return
 
@@ -947,7 +1250,7 @@ function endManageDrag(commit: boolean) {
     ds.ghostEl.remove()
   }
   if (commit && ds.sourceId !== null && ds.insertIndex !== null) {
-    const nodes = tagStore.flatTagList
+    const nodes = displayTagList.value
     // 将 insertIndex 转换为目标 tag id
     let targetId: number | null = null
     const ii = ds.insertIndex
@@ -982,10 +1285,10 @@ const contextMenuAnchor = (() => {
   return el
 })()
 
-// 加载标签，根据当前工作目录过滤
+// 加载标签：工作区视角只取这个工作区的；全局视图与媒体库视角取全部工作区的
+// （媒体库可以跨工作区，维度与取值是全局标签）
 function loadTagsForWorkspace() {
-  const workspace = appStore.currentWorkspace
-  tagStore.loadTags(workspace || undefined)
+  tagStore.loadTags(fileStore.tagRootOf())
 }
 
 onMounted(() => {
@@ -1004,6 +1307,9 @@ onUnmounted(() => {
 // 监听工作目录变化，重新加载标签
 watch(() => appStore.currentWorkspace, (newWorkspace, oldWorkspace) => {
   if (fileStore.isSwitchingTab) return
+  // 固定的标签页不跟着换工作区：BrowserView 里监听工作区的 watcher 会另开或切到对应标签页，
+  // 标签树与标签选择由 switchTab 按目标标签页换。本 watcher 先触发，这里清选择清掉的是固定页的过滤条件
+  if (fileStore.pinnedTabStays(appStore.activeWorkspace || '', appStore.isGlobalView)) return
   if (newWorkspace !== oldWorkspace) {
     console.log('[TagPanel] Workspace changed from', oldWorkspace, 'to', newWorkspace)
     // 清除标签选择
@@ -1023,7 +1329,24 @@ function restoreCurrentView() {
   fileStore.reloadCurrentView()
 }
 
-function handleTagClick(tagId: number, event: MouseEvent) {
+/**
+ * 非管理模式下点一行标签。
+ *
+ * 媒体库视角下标签树只用于管理与新建标签，点击不改变文件浏览区（不定位、不筛选）：
+ * 点带取值的维度行等同点它的展开箭头（检索时维度被强制展开，点了不变），
+ * 点取值或更深的标签什么都不做；按取值筛选文件在交叉筛选条里进行。
+ * 工作区视角下是标签面板的多选过滤。
+ *
+ * @param node 这一行的节点
+ * @param event 点击事件，Ctrl / Cmd 表示多选
+ */
+function handleTagClick(node: TagTreeNode, event: MouseEvent) {
+  if (inLibrary.value) {
+    if (clickTogglesRow(node)) toggleRowExpand(node.tag)
+    return
+  }
+
+  const tagId = node.tag.id
   const multi = event.ctrlKey || event.metaKey
 
   // 检查是否点击的是已选中的标签
@@ -1059,16 +1382,44 @@ function clearFilter() {
   restoreCurrentView()
 }
 
+/**
+ * 把一批标签从工作区的标签过滤里拿掉，并按剩下的选择刷新当前视图。
+ *
+ * 标签刚设为浏览维度时用：它连同子标签从工作区视角消失，还留在过滤条件里的话，
+ * 文件区会被一个看不见的标签过滤。没有一个在选择里时什么都不做。
+ *
+ * @param ids 要拿掉的标签 id
+ */
+function dropFromTagFilter(ids: Iterable<number>) {
+  if (inLibrary.value) return
+  let changed = false
+  for (const id of ids) {
+    if (tagStore.selectedTagIds.delete(id)) changed = true
+  }
+  if (!changed) return
+  if (tagStore.selectedTagIds.size > 0) {
+    fileStore.filterByTags(Array.from(tagStore.effectiveTagIds))
+  } else {
+    clearFilter()
+  }
+}
+
 async function createTag() {
   if (!newTag.value.name.trim()) {
     ElMessage.warning('请输入标签名称')
     return
   }
 
+  // 媒体库视角下新建的顶级标签是全局普通标签，建完就不在面板里了：只允许在本库的维度下新建取值
+  if (inLibrary.value && !libraryFacets.value.some(facet => facet.id === newTag.value.parentId)) {
+    ElMessage.warning(LIBRARY_PARENT_REQUIRED)
+    return
+  }
   try {
-    // 传入当前工作目录，实现标签隔离
-    const workspace = appStore.currentWorkspace || undefined
-    await tagStore.createTag(
+    // 顶级标签建在当前工作区（全局视图与媒体库视角下建成全局标签）；
+    // 子标签由后端放进父标签所在的作用域
+    const workspace = fileStore.tagRootOf()
+    const created = await tagStore.createTag(
       newTag.value.name,
       newTag.value.color,
       newTag.value.description,
@@ -1076,15 +1427,23 @@ async function createTag() {
       newTag.value.icon || undefined,
       newTag.value.parentId,
     )
+    // 在维度下新建了取值：展开维度并把新取值滚进视野（维度默认折叠，新取值排在最后）
+    const parent = newTag.value.parentId != null ? tagStore.tagMap.get(newTag.value.parentId) : undefined
+    if (parent && isFacetTag(parent)) {
+      if (!tagStore.expandedTagIds.has(parent.id)) tagStore.toggleExpand(parent.id)
+      void nextTick(() => {
+        tagListRef.value?.querySelector(`[data-tag-id="${created.id}"]`)?.scrollIntoView({ block: 'nearest' })
+      })
+    }
     ElMessage.success('标签创建成功')
     showCreateDialog.value = false
     newTag.value = { name: '', color: '#409EFF', icon: '', description: '', parentId: null }
   } catch (error: any) {
-    // 处理 409 冲突错误
+    // 409：同一个父标签下已有同名标签（不同父标签下可以同名）
     if (error?.response?.status === 409) {
-      ElMessage.error('该工作目录下已存在同名标签')
+      ElMessage.error(SIBLING_CONFLICT)
     } else {
-      ElMessage.error('标签创建失败')
+      ElMessage.error(error?.response?.data?.detail || '标签创建失败')
     }
   }
 }
@@ -1146,11 +1505,63 @@ function createChildTag() {
     description: '',
     parentId: parent.id,
   }
-  // 展开父节点，便于创建后立即可见
-  if (!tagStore.expandedTagIds.has(parent.id)) {
+  // 普通父标签在打开对话框时展开，便于创建后立即可见；
+  // 维度默认折叠，等建成了再展开（见 createTag），取消时不动
+  if (!isFacetTag(parent) && !tagStore.expandedTagIds.has(parent.id)) {
     tagStore.toggleExpand(parent.id)
   }
   showCreateDialog.value = true
+}
+
+/**
+ * 右键「设为 / 取消浏览维度」。
+ *
+ * 设为维度时一律建成分类维度（界面上不再让用户选人物或分类）；它连同子标签改成全局标签、
+ * 移到媒体库一边，工作区视角不再列出，原先在工作区标签过滤里选着的随之去掉。
+ * 取消时后端会把这个维度从所有媒体库里拿掉；有库在用它就先确认，
+ * 写明会从哪些库里移除。成功后重新取库列表，维度条随之更新。
+ *
+ * @param kind 新的维度类型（界面只传 'category'）；null 表示取消浏览维度
+ */
+async function setFacetKind(kind: FacetKind | null) {
+  const tag = selectedTag.value
+  contextMenuVisible.value = false
+  if (!tag || tag.parent_id != null) return
+
+  if (kind === null) {
+    // 媒体库不属于任何工作区：在全部媒体库里找用到它的
+    const users = libraryStore.librariesUsingFacet(tag.id)
+    if (users.length) {
+      try {
+        await ElMessageBox.confirm(
+          `「${tag.name}」正被这些媒体库用作维度：${users.map(library => library.name).join('、')}。`
+            + '取消后它会从这些库的维度条上移除；标签本身和文件上的标签都不受影响。',
+          '取消浏览维度',
+          { confirmButtonText: '取消维度', cancelButtonText: '保留', type: 'warning' }
+        )
+      } catch {
+        return
+      }
+    }
+  }
+
+  try {
+    const wasFacet = !!tag.facet_kind
+    await tagStore.updateTag(tag.id, { facet_kind: kind })
+    await libraryStore.loadLibraries(true)
+    if (kind !== null && !wasFacet) {
+      // 设为维度时它连同子标签改成了全局标签，各工作区的标签树都要重取
+      await tagStore.reloadTags()
+      // 重取后再清过滤：重取会按标签页的查询条件恢复选择，先清会被恢复回来
+      dropFromTagFilter([tag.id, ...tagStore.getDescendantIds(tag.id)])
+    }
+    ElMessage.success(
+      kind === null ? `「${tag.name}」不再是浏览维度`
+        : `「${tag.name}」已设为浏览维度，可以在媒体库设置里选用；它和下面的标签不再在工作区里显示`
+    )
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '设置浏览维度失败')
+  }
 }
 
 async function saveTagEdit() {
@@ -1169,8 +1580,12 @@ async function saveTagEdit() {
     })
     ElMessage.success('标签更新成功')
     showEditDialog.value = false
-  } catch (error) {
-    ElMessage.error('标签更新失败')
+  } catch (error: any) {
+    // 409：改名或换父级后与新的同级标签重名；400 带着原因（如浏览维度不能挪到别的标签下）。
+    // 请求失败时本地状态保持原样
+    ElMessage.error(
+      error?.response?.status === 409 ? SIBLING_CONFLICT : (error?.response?.data?.detail || '标签更新失败')
+    )
   }
 }
 
@@ -1230,12 +1645,22 @@ async function confirmDeleteTag() {
   }
 
   try {
-    await tagStore.deleteMany([tag.id], action === 'children-up' ? 'promote' : 'descendants')
+    const result = await tagStore.deleteMany([tag.id], action === 'children-up' ? 'promote' : 'descendants')
 
     ElMessage.success('标签删除成功')
+    notifyRenamed(result)
   } catch (error) {
     console.error('Failed to delete tag:', error)
-    ElMessage.error('标签删除失败')
+    const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+    ElMessage.error(typeof detail === 'string' ? `标签删除失败：${detail}` : '标签删除失败')
+  }
+}
+
+/** 提升的子标签与维度同名、不能并进去时后端改了名：告诉用户改成了什么 */
+function notifyRenamed(result: { renamed?: [number, string][] }) {
+  const names = (result.renamed ?? []).map(([, name]) => `「${name}」`)
+  if (names.length) {
+    ElMessage.info(`有子标签与浏览维度同名，不能并进去，已改名为 ${names.join('、')}`)
   }
 }
 </script>
@@ -1338,6 +1763,14 @@ async function confirmDeleteTag() {
   margin-left: auto;
 }
 
+.tag-list-empty {
+  padding: 16px 8px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+}
+
 .tag-list {
   flex: 1;
   overflow-y: auto;
@@ -1363,6 +1796,15 @@ async function confirmDeleteTag() {
 .tag-item.manage-item {
   cursor: grab;
   user-select: none;
+}
+
+/* 媒体库视角下点击不起作用的行（取值、没有取值的维度）：不显示手形；能拖到媒体卡片上的显示抓手 */
+.tag-item.library-passive {
+  cursor: default;
+}
+
+.tag-item.library-passive[draggable="true"] {
+  cursor: grab;
 }
 
 .tag-item.manage-item:active,
@@ -1420,6 +1862,11 @@ async function confirmDeleteTag() {
   text-align: center;
 }
 
+/* 维度的统一图标：与 .tag-icon 同宽，维度名称和带 emoji 的行起点一致 */
+.tag-facet-icon {
+  width: 18px;
+}
+
 .tag-name {
   flex: 1;
   font-size: 13px;
@@ -1449,6 +1896,16 @@ async function confirmDeleteTag() {
 
 .tag-expand-btn:hover {
   background-color: var(--color-bg-tertiary);
+  color: var(--color-text-primary);
+}
+
+/* 折叠着的维度里有选中的标签：箭头垫一层标签色的淡底并描边（悬停时也保持）。
+   箭头本身用文字色：标签色可能很浅，白色箭头压在上面看不见。
+   --tag-color 由行的内联样式注入（getTagItemStyle） */
+.tag-expand-btn.has-lit-inside,
+.tag-expand-btn.has-lit-inside:hover {
+  background-color: color-mix(in srgb, var(--tag-color, var(--color-accent)) 30%, transparent);
+  box-shadow: inset 0 0 0 1px var(--tag-color, var(--color-accent));
   color: var(--color-text-primary);
 }
 
@@ -1510,6 +1967,14 @@ async function confirmDeleteTag() {
   background: var(--color-bg-tertiary);
 }
 
+/* 浏览维度：只展示统一的维度图标，不可点，悬停也不变样 */
+.dialog-icon-btn.facet-locked,
+.dialog-icon-btn.facet-locked:hover {
+  cursor: default;
+  border-style: solid;
+  background: var(--color-bg-secondary);
+}
+
 .dialog-icon-emoji {
   font-size: 36px;
   line-height: 1;
@@ -1563,6 +2028,23 @@ async function confirmDeleteTag() {
 
 .context-menu-item.delete:hover {
   background-color: var(--color-danger-light);
+}
+
+.context-menu-divider {
+  height: 1px;
+  margin: 4px 0;
+  background-color: var(--color-border);
+}
+
+/* 浏览维度徽标：媒体库按这个顶级标签的子标签来逛 */
+.facet-badge {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 18px;
+  background: var(--color-accent-light);
+  color: var(--color-accent);
 }
 </style>
 

@@ -6,9 +6,11 @@ import 'element-plus/dist/index.css'
 import App from './App.vue'
 import router from './router'
 import './styles/index.css'
+import './styles/cards.css'
 import { resolveApiBaseUrl } from './api/baseUrl'
 import { invoke } from '@tauri-apps/api/core'
 import { installGlobalDragCleanup } from './utils/dragItems'
+import { installExternalDropGuard } from './utils/externalDrop'
 
 async function bootstrap() {
   const host = document.getElementById('app')!
@@ -50,6 +52,8 @@ async function bootstrap() {
 
   // 兜底清理拖拽状态：源卡片在拖拽中被卸载时 dragend 不会触发
   installGlobalDragCleanup()
+  // 外部文件拖到没有落点的区域时拒收，否则 WebView 会直接打开那个文件
+  installExternalDropGuard()
 
   app.mount('#app')
 }

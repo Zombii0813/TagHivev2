@@ -5,8 +5,8 @@
  * 这里的 JS 动画（Web Animations / View Transitions）不受该规则约束，需自行判断。
  */
 
-/** 与 styles/index.css 中 --ease-out 保持一致的进场缓动曲线 */
-const EASE_OUT = 'cubic-bezier(0.22, 1, 0.36, 1)'
+/** 与 styles/index.css 中 --ease-out 保持一致的进场缓动曲线（utils/layoutFlip.ts 复用） */
+export const EASE_OUT = 'cubic-bezier(0.22, 1, 0.36, 1)'
 
 /** fadeInElement 创建的动画标识，用于在重复触发时只取消自己创建的那一条 */
 const FADE_ANIMATION_ID = 'th-content-fade'

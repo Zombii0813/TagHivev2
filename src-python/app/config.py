@@ -36,7 +36,13 @@ class Settings(BaseSettings):
     
     # 缩略图缓存
     thumbs_dir: str = str(get_data_dir() / "thumbnails")
-    
+
+    # 用户上传的封面图：不受缩略图清理影响，保存时按需创建目录
+    covers_dir: str = str(get_data_dir() / "covers")
+
+    # 媒体截图（文件详情里的截图行）：与封面一样按内容哈希命名，保存时按需创建目录
+    stills_dir: str = str(get_data_dir() / "stills")
+
     # 服务器
     host: str = "127.0.0.1"
     port: int = 8721

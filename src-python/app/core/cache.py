@@ -20,6 +20,35 @@ class CacheKey:
     sort_by: Optional[str]
     sort_desc: bool
     use_fts: bool
+    # 媒体库的查询条件：漏掉任何一项都会让条件不同的查询命中同一份缓存
+    tag_groups: tuple[tuple[int, ...], ...] = ()
+    missing_facets: tuple[int, ...] = ()
+    include_title: bool = False
+
+    @classmethod
+    def from_query(cls, query: SearchQuery) -> "CacheKey":
+        """由搜索查询生成缓存键。
+
+        Args:
+            query: 搜索查询
+
+        Returns:
+            覆盖查询全部条件的缓存键
+        """
+        return cls(
+            text=query.text,
+            root=query.root,
+            roots=query.roots,
+            types=query.types,
+            tags=query.tags,
+            match_all_tags=query.match_all_tags,
+            sort_by=query.sort_by,
+            sort_desc=query.sort_desc,
+            use_fts=query.use_fts,
+            tag_groups=query.tag_groups,
+            missing_facets=query.missing_facets,
+            include_title=query.include_title,
+        )
 
     def __str__(self) -> str:
         """生成缓存键的字符串表示"""
@@ -33,6 +62,9 @@ class CacheKey:
             self.sort_by or "",
             str(self.sort_desc),
             str(self.use_fts),
+            repr(self.tag_groups),
+            repr(self.missing_facets),
+            str(self.include_title),
         ]
         return "|".join(parts)
 
@@ -74,18 +106,7 @@ class SearchCache:
         Returns:
             缓存的搜索结果，如果没有缓存或缓存过期则返回None
         """
-        key = CacheKey(
-            text=query.text,
-            root=query.root,
-            roots=query.roots,
-            types=query.types,
-            tags=query.tags,
-            match_all_tags=query.match_all_tags,
-            sort_by=query.sort_by,
-            sort_desc=query.sort_desc,
-            use_fts=query.use_fts,
-        )
-        cache_key = key.to_hash()
+        cache_key = CacheKey.from_query(query).to_hash()
 
         if cache_key in self._cache:
             cached = self._cache[cache_key]
@@ -104,18 +125,7 @@ class SearchCache:
             query: 搜索查询
             results: 搜索结果
         """
-        key = CacheKey(
-            text=query.text,
-            root=query.root,
-            roots=query.roots,
-            types=query.types,
-            tags=query.tags,
-            match_all_tags=query.match_all_tags,
-            sort_by=query.sort_by,
-            sort_desc=query.sort_desc,
-            use_fts=query.use_fts,
-        )
-        cache_key = key.to_hash()
+        cache_key = CacheKey.from_query(query).to_hash()
 
         # 如果缓存已满，移除最旧的缓存
         if len(self._cache) >= self._max_size:

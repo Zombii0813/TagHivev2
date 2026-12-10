@@ -58,7 +58,7 @@
               >
                 <el-icon class="ft-root-icon"><Folder /></el-icon>
                 <span class="ft-root-name">{{ root.node.name }}</span>
-                <span class="ft-root-count">({{ root.totalFiles }})</span>
+                <span class="ft-root-count">({{ root.node.direct_file_count }})</span>
               </div>
 
               <!-- 子树 -->
@@ -141,7 +141,7 @@ import { wsClient } from '../api/websocket'
 import { useFileStore } from '../stores/files'
 import type { FolderNode } from '../types'
 import FolderTreeNode from './FolderTreeNode.vue'
-import { hasItemDrag, getItemDrag } from '../utils/dragItems'
+import { hasItemDrag, getItemDrag, itemDropEffect } from '../utils/dragItems'
 
 const fileStore = useFileStore()
 
@@ -179,20 +179,13 @@ const floatStyle = computed(() => ({
 }))
 
 // ─── 数据 ─────────────────────────────────────────────────────
-interface TreeRoot { node: FolderNode; wsPath: string; totalFiles: number }
+interface TreeRoot { node: FolderNode; wsPath: string }
 const loading = ref(false)
 const treeRoots = ref<TreeRoot[]>([])
 const selectedPath = ref('')
 
 function lastName(p: string) {
   return p.split(/[/\\]/).filter(Boolean).pop() || p
-}
-
-// 计算工作区总文件数（根目录直接文件 + 各子目录文件数）
-function calcTotal(root: FolderNode): number {
-  let count = root.file_count
-  for (const child of root.children) count += child.file_count
-  return count
 }
 
 async function loadOne(ws: string): Promise<TreeRoot | null> {
@@ -202,10 +195,11 @@ async function loadOne(ws: string): Promise<TreeRoot | null> {
       name: lastName(ws),
       path: ws,
       file_count: res.root_file_count,
+      direct_file_count: res.root_file_count,
       children: res.folders,
       is_expanded: true,
     }
-    return { node, wsPath: ws, totalFiles: calcTotal(node) }
+    return { node, wsPath: ws }
   } catch (e) {
     console.error('FolderTreePanel: failed to load', ws, e)
     return null
@@ -380,7 +374,7 @@ function onRootDragOver(rootPath: string, event: DragEvent) {
   event.preventDefault()
   dropActivePath.value = rootPath
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = event.ctrlKey || event.metaKey ? 'copy' : 'move'
+    event.dataTransfer.dropEffect = itemDropEffect(event)
   }
 }
 

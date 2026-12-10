@@ -420,6 +420,56 @@ async def test_export_with_non_latin_workspace_name(repo: Repo, tmp_path: Path):
     assert quote("taghive-export-影视 收藏-", safe="") in header
 
 
+def test_global_plain_tags_survive_export_and_import(repo: Repo, tmp_path: Path):
+    """全局普通标签随标签包导出，导入后仍是全局标签，文件关联还在。"""
+    from app.services.tag_transfer import ImportPlan, commit_import, export_workspace, match_files, parse_thpack
+
+    ws = tmp_path / "ws"
+    source = _make_file(ws, "电影/花样年华.mkv", b"movie")
+    row = _index(repo, source)
+    rating = _tag(repo, "评级", None)
+    four_star = _tag(repo, "四星", None, parent=rating)
+    to_watch = _tag(repo, "待看", ws)
+    row.tags = [four_star, to_watch]
+    repo.session.commit()
+
+    payload = parse_thpack(export_workspace(repo, str(ws)))
+    by_name = {t.name: t for t in payload.tags}
+    assert by_name["评级"].global_scope and by_name["四星"].global_scope
+    assert not by_name["待看"].global_scope
+
+    # 模拟换机：同一个文件出现在另一个工作区，本地没有任何标签
+    ws2 = tmp_path / "ws2"
+    copy = ws2 / "电影" / "花样年华.mkv"
+    copy.parent.mkdir(parents=True)
+    shutil.copy2(source, copy)
+    for tag in list(repo.session.query(Tag)):
+        repo.session.delete(tag)
+    copy_row = _index(repo, copy)
+    repo.session.commit()
+
+    match = match_files(repo, payload, str(ws2))
+    plan = ImportPlan(workspace=str(ws2))
+    for entry in match.unique:
+        plan.file_decisions[entry.exported.rel_path] = list(entry.candidates)
+    commit_import(repo, payload, plan)
+    repo.session.commit()
+    repo.session.expire_all()
+
+    scopes = {t.name: t.workspace for t in repo.session.query(Tag)}
+    assert scopes == {"评级": None, "四星": None, "待看": ws2.as_posix()}
+    linked = sorted(t.name for t in repo.get_file_by_id(copy_row.id).tags)
+    assert linked == ["四星", "待看"]
+
+
+def test_old_packs_without_scope_import_into_the_workspace():
+    """没有 scope 字段的旧包：普通标签按工作区标签处理（兼容）。"""
+    from app.services.tag_transfer import _parse_tag
+
+    tag = _parse_tag({"export_id": "t_1", "name": "旧标签"})
+    assert tag.global_scope is False
+
+
 def test_import_session_claim_is_exclusive():
     """同一导入会话同时只能有一个提交在执行。"""
     from app.services.import_session import ImportSessionStore
@@ -433,6 +483,36 @@ def test_import_session_claim_is_exclusive():
     assert store.claim(token)[1] == "ok"
     store.discard(token)
     assert store.claim(token) == (None, "missing")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_import_commit_is_rejected_and_failure_releases(repo: Repo, monkeypatch):
+    """提交进行中再提交返回 409；提交失败后会话放回，可以重试。"""
+    from app.api import routes
+    from app.api.models import ImportCommitRequestDTO
+    from app.services.import_session import get_import_store
+    from app.services.tag_transfer import MatchResult
+
+    store = get_import_store()
+    token = store.create(payload=SimpleNamespace(), match=MatchResult(), target_workspace="D:/ws")
+    try:
+        store.claim(token)
+        with pytest.raises(HTTPException) as busy:
+            await routes.import_commit(ImportCommitRequestDTO(token=token), repo=repo)
+        assert busy.value.status_code == 409
+        store.release(token)
+
+        def fail(*args, **kwargs):
+            """模拟裁决不合法。"""
+            raise ValueError("裁决不合法")
+
+        monkeypatch.setattr(routes, "commit_import", fail)
+        with pytest.raises(HTTPException) as bad:
+            await routes.import_commit(ImportCommitRequestDTO(token=token), repo=repo)
+        assert bad.value.status_code == 400
+        assert store.claim(token)[1] == "ok"
+    finally:
+        store.discard(token)
 
 
 # ---------------------------------------------------------------- 接口
