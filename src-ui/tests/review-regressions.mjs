@@ -1015,6 +1015,33 @@ try {
       },
     }
   }
+  await test('UI-09-01: video posters follow the selected cover and leave playback URLs intact', async () => {
+    const store = useFileStore()
+    const tab = store.activeTab
+    tab.files = [
+      { id: 1, name: 'a.mp4', path: 'W/a.mp4', type: 'video', width: 640, height: 360, tag_ids: [] },
+      { id: 2, name: 'b.mkv', path: 'W/b.mkv', type: 'video', width: 640, height: 360, tag_ids: [], cover_path: 'W/b.jpg' },
+    ]
+    store.selectFile(1)
+    const { state, stop } = await setupActions('/src/views/DetailPanel.vue')
+    try {
+      assert.match(state.videoPoster.value, /thumbnails\/1\/poster/)
+      assert.match(state.previewUrl.value, /files\/1\/preview/)
+      tab.browseMode = 'library'
+      store.selectFile(2); await nextTick()
+      const poster = () => new URL(state.videoPoster.value, 'http://localhost').searchParams
+      assert.equal(poster().get('path'), 'W/b.jpg')
+      assert.equal(poster().get('size'), 'xl-fit')
+      tab.files[1].cover_path = 'W/新 封面.png'
+      assert.equal(poster().get('path'), 'W/新 封面.png')
+      tab.files[1].cover_path = null
+      tab.files[1].cover_mode = 'thumbnail'
+      assert.equal(poster().get('path'), 'W/b.mkv')
+      assert.match(state.previewUrl.value, /files\/2\/transcode/)
+      store.clearSelection(); await nextTick()
+      assert.equal(state.videoPoster.value, undefined)
+    } finally { stop() }
+  })
   await test('DLG-06: release video before rename, submit once and restore preview on failure or success', async () => {
     const store = useFileStore()
     store.activeTab.files = [{ id: 1, name: 'a.mp4', path: 'W/a.mp4', type: 'video', width: 640, height: 360, tag_ids: [] }]

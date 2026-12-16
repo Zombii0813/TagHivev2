@@ -25,6 +25,11 @@ export const thumbnailApi = {
     return mediaUrl(`/api/thumbnails/by-path?${params.toString()}`)
   },
 
+  // 工作区的文件列表没有媒体库封面信息，由后端按视频 ID 解析
+  getVideoPosterUrl(fileId: number): string {
+    return mediaUrl(`/api/thumbnails/${fileId}/poster`)
+  },
+
   // 获取原始文件 URL（用于原生可播放视频，如 mp4/webm）
   getFileUrl(fileId: number): string {
     return mediaUrl(`/api/files/${fileId}/preview`)

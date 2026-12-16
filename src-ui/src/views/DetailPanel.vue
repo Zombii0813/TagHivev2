@@ -44,6 +44,7 @@
           ref="videoRef"
           :key="previewUrl"
           :src="previewUrl"
+          :poster="videoPoster"
           controls
           preload="metadata"
           crossorigin="anonymous"
@@ -325,6 +326,16 @@ const thumb = useThumbnail(selectedFile, 'xl-fit')
 const previewVideoId = computed(() => {
   const file = selectedFile.value
   return file?.type === 'video' && file.id !== fileStore.renamingFileId ? file.id : null
+})
+
+// poster 只在首次播放前显示，暂停或拖动进度条时保持当前帧。
+const videoPoster = computed(() => {
+  const file = selectedFile.value
+  if (!file || previewVideoId.value === null) return undefined
+  if (file.cover_path || inLibraryView.value) {
+    return thumbnailApi.getThumbnailUrlByPath(file.cover_path || file.path, 'xl-fit')
+  }
+  return thumbnailApi.getVideoPosterUrl(file.id)
 })
 
 /** 停掉预览视频并断开媒体流 */

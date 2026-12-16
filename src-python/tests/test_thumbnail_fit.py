@@ -245,6 +245,33 @@ def test_by_path_serves_fit_size_and_contains_bad_sizes(monkeypatch: pytest.Monk
     assert service.get_thumbnail_path(source.as_posix(), "../x").parent.resolve() == thumbs_dir
 
 
+def test_video_poster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo):
+    """播放器取已解析的真实封面，手动封面与固定截图模式都优先于同名图。"""
+    import io
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    image = _wide_image(tmp_path / "clip.png", (1280, 720))
+    custom = _wide_image(tmp_path / "custom.png", (600, 1200))
+    row = repo.upsert_file(make_meta(str(video), type_="video"))
+    repo.upsert_file(make_meta(str(image)))
+    repo.session.commit()
+    url = f"/api/thumbnails/{row.id}/poster"
+    client, service = _thumbnail_client(monkeypatch, tmp_path)
+    with client:
+        with Image.open(io.BytesIO(client.get(url).content)) as poster:
+            assert poster.size == (800, 450)
+        repo.set_media_meta(row.id, {"cover_path": custom.as_posix()})
+        repo.session.commit()
+        with Image.open(io.BytesIO(client.get(url).content)) as poster:
+            assert poster.size == (400, 800)
+        repo.set_media_meta(row.id, {"cover_mode": "thumbnail"})
+        repo.session.commit()
+        frame = service.get_thumbnail_path(video.as_posix(), "xl-fit")
+        Image.new("RGB", (640, 480)).save(frame)
+        assert client.get(url).content == frame.read_bytes()
+
+
 def test_by_id_queues_fit_size_separately(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo):
     """按 id 接口：medium-fit 缓存未命中时回占位并按规格入队，与 medium 是两个独立任务。"""
     from app.core.async_thumbnail import AsyncThumbnailGenerator, Priority

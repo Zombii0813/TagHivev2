@@ -62,6 +62,19 @@ def get_thumbnail_by_path(path: str, size: str = "medium"):
     Returns:
         缩略图文件响应。
     """
+    return _thumbnail_response(path, size)
+
+
+def _thumbnail_response(path: str, size: str) -> FileResponse:
+    """同步获取真实缩略图，供按路径取图与播放器封面共用。
+
+    Args:
+        path: 图片或视频的本地路径。
+        size: 缩略图规格。
+
+    Returns:
+        已生成的缩略图文件响应。
+    """
     from pathlib import Path as _Path
 
     size = normalize_size(size)
@@ -79,6 +92,29 @@ def get_thumbnail_by_path(path: str, size: str = "medium"):
         if result is None or not thumb_path.exists():
             raise HTTPException(status_code=415, detail="Cannot generate thumbnail for this file")
     return FileResponse(str(thumb_path))
+
+
+@router.get("/{file_id}/poster")
+@threaded
+def get_video_poster(file_id: int):
+    """为没有随列表下发封面的详情预览解析视频封面。
+
+    Args:
+        file_id: 视频文件 ID。
+
+    Returns:
+        原比例封面图，无外部封面时取视频截图。播放器不会重试透明占位图。
+    """
+    from ..db import get_session, Repo
+
+    with get_session() as session:
+        repo = Repo(session)
+        file = repo.get_file_by_id(file_id)
+        if not file or file.type != "video":
+            raise HTTPException(status_code=404, detail="Video not found")
+        covers = repo.resolve_media_covers([file], repo.get_media_meta_map([file_id]))
+        path = covers.get(file_id, file.path)
+    return _thumbnail_response(path, "xl-fit")
 
 
 @router.get("/stats")
