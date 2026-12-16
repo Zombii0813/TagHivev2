@@ -9,6 +9,13 @@ body.taghive-lasso-active * {
   -webkit-user-select: none !important;
 }
 
+/* 标签只在应用内拖动。指针保持普通箭头，拖影不遮挡落点。 */
+body.tag-dragging,
+body.tag-dragging * {
+  cursor: default !important;
+  user-select: none !important;
+}
+
 /* 全局变量 */
 :root {
   --sidebar-width: 260px;

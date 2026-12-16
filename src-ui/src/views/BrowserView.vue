@@ -2,14 +2,12 @@
   <div
     class="browser-view"
     :class="{ 'external-drop-active': externalDropActive }"
+    :style="{ '--tag-color': dragTagMeta?.color || undefined }"
     :data-drop-hint="externalDropHint"
     @dragenter.capture="handleExternalDragOver"
     @dragover.capture="handleExternalDragOver"
     @dragleave.capture="handleExternalDragLeave"
     @drop.capture="handleExternalDrop"
-    @dragenter.prevent="handleTagDragOver"
-    @dragover.prevent="handleTagDragOver"
-    @drop.prevent="clearDropIndicators"
   >
     <!-- 空状态：无工作区时显示引导 -->
     <div v-if="appStore.workspaces.length === 0" class="empty-state-container">
@@ -53,13 +51,9 @@
             :selected-ids="fileStore.selectedIds"
             :multi-select-mode="multiSelectMode"
             :active-drop-file-id="activeDropFileId"
-            :drag-tag-meta="dragTagMeta"
             @file-click="handleFileClick"
             @file-dblclick="handleFileDblClick"
             @file-contextmenu="handleFileContextMenu"
-            @file-drag-over="handleFileDragOver"
-            @file-drag-leave="handleFileDragLeave"
-            @file-drop="handleFileDrop"
             @checkbox-click="handleCheckboxClick"
             @file-dragstart="handleFileDragStart"
             @file-dragend="handleItemDragEnd"
@@ -104,13 +98,9 @@
             :selected-ids="fileStore.selectedIds"
             :multi-select-mode="multiSelectMode"
             :active-drop-file-id="activeDropFileId"
-            :drag-tag-meta="dragTagMeta"
             @file-click="handleFileClick"
             @file-dblclick="handleFileDblClick"
             @file-contextmenu="handleFileContextMenu"
-            @file-drag-over="handleFileDragOver"
-            @file-drag-leave="handleFileDragLeave"
-            @file-drop="handleFileDrop"
             @checkbox-click="handleCheckboxClick"
             @file-dragstart="handleFileDragStart"
             @file-dragend="handleItemDragEnd"
@@ -150,13 +140,9 @@
             :selected-ids="fileStore.selectedIds"
             :multi-select-mode="multiSelectMode"
             :active-drop-file-id="activeDropFileId"
-            :drag-tag-meta="dragTagMeta"
             @file-click="handleFileClick"
             @file-dblclick="handleFileDblClick"
             @file-contextmenu="handleFileContextMenu"
-            @file-drag-over="handleFileDragOver"
-            @file-drag-leave="handleFileDragLeave"
-            @file-drop="handleFileDrop"
             @checkbox-click="handleCheckboxClick"
             @file-dragstart="handleFileDragStart"
             @file-dragend="handleItemDragEnd"
@@ -194,13 +180,9 @@
             :selected-ids="fileStore.selectedIds"
             :multi-select-mode="multiSelectMode"
             :active-drop-file-id="activeDropFileId"
-            :drag-tag-meta="dragTagMeta"
             @file-click="handleFileClick"
             @file-dblclick="handleFileDblClick"
             @file-contextmenu="handleFileContextMenu"
-            @file-drag-over="handleFileDragOver"
-            @file-drag-leave="handleFileDragLeave"
-            @file-drop="handleFileDrop"
             @checkbox-click="handleCheckboxClick"
             @file-dragstart="handleFileDragStart"
             @file-dragend="handleItemDragEnd"
@@ -241,7 +223,7 @@
           :class="{ 'drop-active': explorerDropActive }"
           @mousedown="handleGridMouseDown"
           @dragenter="handleExplorerDragOver"
-      @dragover="handleExplorerDragOver"
+          @dragover="handleExplorerDragOver"
           @dragleave="handleExplorerDragLeave"
           @drop="handleExplorerDrop"
         >
@@ -287,6 +269,7 @@
               v-for="file in fileStore.files"
               :key="file.id"
               class="explorer-file-cell"
+              :class="{ 'file-drop-active': activeDropFileId === file.id }"
               :data-file-id="file.id"
               :data-flip-key="`f:${file.id}`"
               role="option"
@@ -366,15 +349,10 @@
             :selected-ids="fileStore.selectedIds"
             :multi-select-mode="multiSelectMode"
             :active-drop-file-id="activeDropFileId"
-            :drag-tag-meta="dragTagMeta"
-            :list-badge-modifier="true"
             :card-variant="libraryCardStyle ?? 'file'"
             @file-click="handleFileClick"
             @file-dblclick="handleFileDblClick"
             @file-contextmenu="handleFileContextMenu"
-            @file-drag-over="handleFileDragOver"
-            @file-drag-leave="handleFileDragLeave"
-            @file-drop="handleFileDrop"
             @checkbox-click="handleCheckboxClick"
             @load-more="handleLoadMore"
           >
@@ -408,14 +386,9 @@
           :selected-ids="fileStore.selectedIds"
           :multi-select-mode="multiSelectMode"
           :active-drop-file-id="activeDropFileId"
-          :drag-tag-meta="dragTagMeta"
-          :list-badge-modifier="true"
           @file-click="handleFileClick"
           @file-dblclick="handleFileDblClick"
           @file-contextmenu="handleFileContextMenu"
-          @file-drag-over="handleFileDragOver"
-          @file-drag-leave="handleFileDragLeave"
-          @file-drop="handleFileDrop"
           @checkbox-click="handleCheckboxClick"
           @load-more="handleLoadMore"
         />
@@ -812,7 +785,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { writeErrorMessage } from '../api/client'
 import { useAppStore } from '../stores/app'
 import { useFileStore, type LocateOptions } from '../stores/files'
-import { isFacetTag, useTagStore } from '../stores/tags'
+import { useTagStore } from '../stores/tags'
 import FileScrollerArea from '../components/FileScrollerArea.vue'
 import { FILE_PULSE_KEY } from '../components/filePulse'
 import { useFileNavigation } from '../composables/useFileNavigation'
@@ -844,7 +817,6 @@ import { wsClient } from '../api/websocket'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading, Edit, Delete, FolderOpened, CopyDocument, Search, ArrowRight, Picture, Position } from '@element-plus/icons-vue'
 import type { ElTree } from 'element-plus'
-import { getDraggedTagId, hasTagDrag, isTagDragInProgress, clearTagDragState, getDragMeta } from '../utils/drag'
 import {
   collectDroppedItems, isExternalFileDrag, pastedFileItems, planToDroppedItems,
   type DroppedItems, type ImportSource,
@@ -853,7 +825,7 @@ import { useExternalImport, type ImportOutcome, type MoveOutcome } from '../comp
 import { setItemDragData, clearItemDragState, getItemDrag, hasItemDrag, itemDropEffect } from '../utils/dragItems'
 import { transferItems } from '../utils/itemTransfer'
 import { isTauriEnv } from '../utils/imageSave'
-import type { TagDragMeta } from '../utils/drag'
+import { activeDropFileId, dragTagMeta } from '../utils/drag'
 
 
 const appStore = useAppStore()
@@ -878,8 +850,6 @@ const scrollerAreaRef = ref<{
 const explorerSentinel = ref<HTMLElement | null>(null)
 let explorerObserver: IntersectionObserver | null = null
 const containerWidth = ref(0)
-const activeDropFileId = ref<number | null>(null)
-const dragTagMeta = ref<TagDragMeta | null>(null)
 const externalDropActive = ref(false)
 // 外部拖入或粘贴后等待选目录的内容；File 对象不需要响应式代理
 const pendingImport = shallowRef<DroppedItems | null>(null)
@@ -2836,7 +2806,7 @@ const explorerDropActive = ref(false)
  * explorer 空白区作为「放入当前目录」的落点。
  *
  * 绑在 .explorer-scroll 整块上而非单独的空白元素：空白区的形状随目录/文件
- * 数量变化，用元素框不住。目录卡片与文件卡片在自己的 dragover 里
+ * 数量变化，用元素框不住。目录卡片在自己的 dragover 里
  * stopPropagation 抢先接管，剩下冒泡到这里的就是真正的空白位置。
  */
 /*
@@ -3397,99 +3367,10 @@ async function refreshFileList() {
   await fileStore.reloadCurrentView()
 }
 
-function clearDropIndicators() {
-  activeDropFileId.value = null
-  dragTagMeta.value = null
-  externalDropActive.value = false
-}
-
-function handleFileDragOver(fileId: number, event: DragEvent) {
-  if (!isTagDragInProgress() && !hasTagDrag(event)) {
-    return
-  }
-
-  activeDropFileId.value = fileId
-  dragTagMeta.value = getDragMeta()
-  if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = 'copy'
-  }
-}
-
-function handleFileDragLeave(fileId: number) {
-  if (activeDropFileId.value === fileId) {
-    activeDropFileId.value = null
-  }
-}
-
-/**
- * 标签所属的浏览维度：沿父链往上找第一个维度（取值，或历史数据里取值下面更深的标签）。
- *
- * @param tagId 标签 id
- * @returns 所属的维度；不在维度下面时为 undefined
- */
-function facetAbove(tagId: number) {
-  const seen = new Set<number>()
-  let current = tagStore.getTagById(tagId)
-  while (current?.parent_id != null && !seen.has(current.parent_id)) {
-    seen.add(current.parent_id)
-    current = tagStore.getTagById(current.parent_id)
-    if (isFacetTag(current)) return current
-  }
-  return undefined
-}
-
-async function handleFileDrop(file: FileSummary, event: DragEvent) {
-  const draggedTagId = getDraggedTagId(event)
-  if (draggedTagId === null) {
-    return
-  }
-
-  // 浏览维度本身不能加给文件，只能加它下面的取值
-  const dragged = tagStore.getTagById(draggedTagId)
-  if (isFacetTag(dragged)) {
-    ElMessage.warning(`「${dragged!.name}」是浏览维度，不能直接加给文件，请拖它下面的取值`)
-    clearDropIndicators()
-    clearTagDragState()
-    return
-  }
-
-  const targetFileIds = fileStore.selectedIds.has(file.id)
-    ? Array.from(fileStore.selectedIds)
-    : [file.id]
-
-  try {
-    const result = await tagStore.assignTagsToFiles(targetFileIds, [draggedTagId])
-    const tag = tagStore.getTagById(draggedTagId)
-    const replaced = result.replaced_files ?? 0
-    // 不可交叉维度的取值：后端替换了文件在该维度下原有的取值，本地 tag_ids 已由 assignTagsToFiles 同步
-    const facet = replaced > 0 ? facetAbove(draggedTagId) : undefined
-    ElMessage.success(
-      facet
-        ? `已把「${tag?.name || '未命名标签'}」设为文件的「${facet.name}」，替换了 ${replaced} 个文件原有的取值`
-        : targetFileIds.length > 1
-          ? `已为 ${targetFileIds.length} 个文件添加标签「${tag?.name || '未命名标签'}」`
-          : `已为文件添加标签「${tag?.name || '未命名标签'}」`
-    )
-  } catch (error: any) {
-    console.error('Failed to drop tag onto file:', error)
-    ElMessage.error(error?.response?.data?.detail || '拖拽标签到文件失败')
-  } finally {
-    clearDropIndicators()
-    clearTagDragState()
-  }
-}
-
-/** 标签拖拽经过文件浏览区：设置允许拖放，避免显示禁止图标 */
-function handleTagDragOver(event: DragEvent) {
-  if ((isTagDragInProgress() || hasTagDrag(event)) && event.dataTransfer) {
-    event.dataTransfer.dropEffect = 'copy'
-  }
-}
-
 /**
  * 外部文件拖到文件浏览区上方。
  *
- * 挂在捕获阶段：文件卡片、目录卡片等子元素的 dragover/drop 处理器会 stopPropagation，
+ * 挂在捕获阶段：目录卡片等子元素的 dragover/drop 处理器会 stopPropagation，
  * 冒泡阶段在卡片上方收不到事件。认出是外部文件后就地处理并截住，不再交给子元素。
  * 媒体库视角下拒收（禁止图标，不显示高亮）。
  */
@@ -3725,138 +3606,19 @@ async function handleExternalDrop(event: DragEvent) {
 }
 
 /* Grid 单元格 */
+.explorer-file-cell,
 .browser-view :deep(.grid-cell) {
   box-sizing: border-box;
   position: relative;
 }
 
-.browser-view :deep(.list-drop-target) {
-  position: relative;
-  transition: background-color 0.2s ease, box-shadow 0.2s ease;
-}
-
-.browser-view :deep(.grid-cell.file-drop-active),
-.browser-view :deep(.list-drop-target.file-drop-active) {
+.browser-view :deep(.file-drop-active) {
   border-radius: 14px;
   box-shadow:
     inset 0 0 0 2px var(--tag-color, var(--color-accent)),
-    0 0 0 4px color-mix(in srgb, var(--tag-color, var(--color-accent)) 18%, transparent),
-    0 6px 24px color-mix(in srgb, var(--tag-color, var(--color-accent)) 28%, transparent);
-  background: color-mix(in srgb, var(--tag-color, var(--color-accent)) 12%, transparent);
-  animation: file-drop-pulse 0.9s ease-in-out infinite alternate;
-  transition: box-shadow 0.18s ease, background-color 0.18s ease;
-}
-
-/* 命中状态下放大文件卡片，配合徽章营造"被吸附"的感觉 */
-.browser-view :deep(.grid-cell.file-drop-active .file-card) {
-  transform: translateY(-4px) scale(1.04);
-  border-color: var(--tag-color, var(--color-accent));
-  box-shadow:
-    0 12px 28px color-mix(in srgb, var(--tag-color, var(--color-accent)) 28%, transparent),
-    0 0 0 1px color-mix(in srgb, var(--tag-color, var(--color-accent)) 35%, transparent);
-}
-
-.browser-view :deep(.tag-drop-badge) {
-  position: absolute;
-  bottom: 56px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 12px 5px 8px;
-  border-radius: 999px;
-  background: var(--tag-color, #409EFF);
-  color: #fff;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  pointer-events: none;
-  box-shadow:
-    0 4px 14px color-mix(in srgb, var(--tag-color, #409EFF) 45%, transparent),
-    0 1px 0 rgba(255, 255, 255, 0.3) inset;
-  border: 1px solid color-mix(in srgb, #ffffff 40%, transparent);
-  animation: tag-badge-appear 0.22s cubic-bezier(0.34, 1.56, 0.64, 1) both;
-  z-index: 10;
-}
-
-.browser-view :deep(.tag-drop-badge--list) {
-  bottom: auto;
-  top: 50%;
-  left: auto;
-  right: 16px;
-  transform: translateY(-50%);
-  animation-name: tag-badge-appear-list;
-}
-
-.browser-view :deep(.tag-drop-badge-plus) {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.92);
-  color: var(--tag-color, #409EFF);
-  font-size: 13px;
-  font-weight: 800;
-  line-height: 1;
-}
-
-.browser-view :deep(.tag-drop-badge-icon) {
-  font-size: 14px;
-  line-height: 1;
-}
-
-.browser-view :deep(.tag-drop-badge-dot) {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: rgba(255,255,255,0.85);
-  flex-shrink: 0;
-}
-
-.browser-view :deep(.tag-drop-badge-name) {
-  max-width: 100px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-@keyframes tag-badge-appear {
-  from {
-    opacity: 0;
-    transform: translateX(-50%) translateY(6px) scale(0.7);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0) scale(1);
-  }
-}
-
-@keyframes tag-badge-appear-list {
-  from {
-    opacity: 0;
-    transform: translateY(-50%) translateX(8px) scale(0.7);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(-50%) translateX(0) scale(1);
-  }
-}
-
-@keyframes file-drop-pulse {
-  from {
-    box-shadow:
-      inset 0 0 0 2px color-mix(in srgb, var(--tag-color, var(--color-accent)) 60%, transparent),
-      0 0 0 4px color-mix(in srgb, var(--tag-color, var(--color-accent)) 14%, transparent),
-      0 4px 18px color-mix(in srgb, var(--tag-color, var(--color-accent)) 22%, transparent);
-  }
-  to {
-    box-shadow:
-      inset 0 0 0 2px var(--tag-color, var(--color-accent)),
-      0 0 0 6px color-mix(in srgb, var(--tag-color, var(--color-accent)) 22%, transparent),
-      0 8px 26px color-mix(in srgb, var(--tag-color, var(--color-accent)) 36%, transparent);
-  }
+    0 0 0 4px color-mix(in srgb, var(--tag-color, var(--color-accent)) 16%, transparent);
+  background: color-mix(in srgb, var(--tag-color, var(--color-accent)) 10%, transparent);
+  transition: box-shadow var(--motion-fast) var(--ease-out), background-color var(--motion-fast) var(--ease-out);
 }
 
 .list-view {

@@ -1,7 +1,7 @@
 <template>
   <div class="app-shell" :class="{ 'is-resizing': resizing }" :style="{ '--sidebar-width': appStore.sidebarWidth + 'px', '--detail-panel-width': appStore.detailWidth + 'px', '--toolbar-height': toolbarHeight + 'px' }">
     <AppMenuBar @command="handleMenuCommand" />
-    <div class="main-layout" @dragover="handleLayoutDragOver">
+    <div class="main-layout">
     <!-- 侧边栏 -->
     <aside class="sidebar" :class="{ collapsed: appStore.sidebarCollapsed }">
       <div class="sidebar-header" :class="{ collapsed: appStore.sidebarCollapsed }">
@@ -477,7 +477,6 @@ import { wsClient } from '../api/websocket'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { ScanProgressEvent, ScanCompletedEvent } from '../types'
 import type { TagTreeNode } from '../stores/tags'
-import { isTagDragInProgress } from '../utils/drag'
 import { notifyBeforeLayoutShift } from '../utils/layoutFlip'
 import { hasItemDrag, getItemDrag, clearItemDragState, itemDropEffect } from '../utils/dragItems'
 import { NO_COPY_MESSAGE } from '../utils/itemTransfer'
@@ -579,16 +578,6 @@ const { visibleTree } = useVisibleTagTree()
 // 折叠态标签图标按层级平铺：父→子→孙，忽略 expandedTagIds（窄列里没法展开）；
 // 工作区视角下没有维度；媒体库视角下只列当前库的维度，维度只列它自己，取值不进窄列
 const collapsedTagFlatList = computed<TagTreeNode[]>(() => flattenWithoutFacetValues(visibleTree.value))
-
-// 全局 dragover 处理：标签拖拽经过中间层时防止显示禁止图标
-function handleLayoutDragOver(event: DragEvent) {
-  if (isTagDragInProgress()) {
-    event.preventDefault()
-    if (event.dataTransfer) {
-      event.dataTransfer.dropEffect = 'copy'
-    }
-  }
-}
 
 const sizeSliderVisible = ref(false)
 

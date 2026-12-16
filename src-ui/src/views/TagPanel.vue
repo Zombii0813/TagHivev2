@@ -1,5 +1,6 @@
 <template>
-  <div class="tag-panel" @dragover="handlePanelDragOver">
+  <div class="tag-panel">
+    <TagDropBadge />
     <div class="panel-header">
       <h3>标签</h3>
       <div class="header-actions">
@@ -102,17 +103,16 @@
             'selected-direct': !isManageMode && isTagLitDirect(node.tag.id),
             'manage-dragging': isManageMode && manageDragState.sourceId === node.tag.id,
             'manage-item': isManageMode,
+            'can-tag-file': !isManageMode && !isFacetTag(node.tag),
             'manage-checked': isManageMode && manageSelectedIds.has(node.tag.id),
             'library-passive': !isManageMode && inLibrary && !clickTogglesRow(node),
           }"
           :style="{ ...getTagItemStyle(node.tag, index), paddingLeft: `${10 + node.depth * 16}px` }"
           :data-tag-id="node.tag.id"
           :title="rowHint(node)"
-          :draggable="!isManageMode && !isFacetTag(node.tag)"
+          @pointerdown="handleTagPointerDown(node.tag, $event)"
           @click="handleTagItemClick(node, $event)"
           @contextmenu.prevent="!isManageMode && handleContextMenu(node.tag, $event)"
-          @dragstart="!isManageMode && handleTagDragStart(node.tag.id, $event)"
-          @dragend="!isManageMode && clearTagDragState()"
         >
           <span
             v-if="isManageMode"
@@ -424,7 +424,8 @@ import { useAppStore } from '../stores/app'
 import { useLibraryStore } from '../stores/library'
 import { isTagLitInLibrary } from '../stores/browserTabs'
 import type { FacetKind, Tag } from '../types'
-import { setTagDragData, clearTagDragState, isTagDragInProgress } from '../utils/drag'
+import { useTagDrag } from '../utils/drag'
+import TagDropBadge from '../components/TagDropBadge.vue'
 import { pickDistinctColor, PRESET_COLORS } from '../utils/color'
 import FacetIcon from '../components/library/FacetIcon.vue'
 
@@ -834,7 +835,7 @@ function handleTagItemClick(node: TagTreeNode, event: MouseEvent) {
     toggleManageSelected(tagId, !manageSelectedIds.value.has(tagId))
     return
   }
-  handleTagClick(node, event)
+  if (!tagDrag.didDrag(tagId)) handleTagClick(node, event)
 }
 
 async function confirmBatchDeleteTags() {
@@ -1448,19 +1449,60 @@ async function createTag() {
   }
 }
 
-// 面板根元素 dragover：标签拖拽时防止在非 tag-list 区域显示禁止图标
-function handlePanelDragOver(event: DragEvent) {
-  if (isTagDragInProgress()) {
-    event.preventDefault()
-    if (event.dataTransfer) {
-      event.dataTransfer.dropEffect = 'copy'
-    }
-  }
+const tagDrag = useTagDrag(handleTagDrop)
+
+function handleTagPointerDown(tag: Tag, event: PointerEvent) {
+  if (isManageMode.value || isFacetTag(tag)) return
+  if ((event.target as Element).closest('.tag-expand-btn')) return
+  tagDrag.start(event, tag)
 }
 
-function handleTagDragStart(tagId: number, event: DragEvent) {
-  const tag = tagStore.getTagById(tagId)
-  setTagDragData(event, tagId, tag ? { name: tag.name, color: tag.color, icon: tag.icon } : undefined)
+/**
+ * 标签所属的浏览维度：沿父链往上找第一个维度（取值，或历史数据里取值下面更深的标签）。
+ *
+ * @param tagId 标签 id
+ * @returns 所属的维度；不在维度下面时为 undefined
+ */
+function facetAbove(tagId: number) {
+  const seen = new Set<number>()
+  let current = tagStore.getTagById(tagId)
+  while (current?.parent_id != null && !seen.has(current.parent_id)) {
+    seen.add(current.parent_id)
+    current = tagStore.getTagById(current.parent_id)
+    if (isFacetTag(current)) return current
+  }
+  return undefined
+}
+
+async function handleTagDrop(fileId: number, draggedTagId: number) {
+  // 浏览维度本身不能加给文件，只能加它下面的取值
+  const dragged = tagStore.getTagById(draggedTagId)
+  if (isFacetTag(dragged)) {
+    ElMessage.warning(`「${dragged!.name}」是浏览维度，不能直接加给文件，请拖它下面的取值`)
+    return
+  }
+
+  const targetFileIds = fileStore.selectedIds.has(fileId)
+    ? Array.from(fileStore.selectedIds)
+    : [fileId]
+
+  try {
+    const result = await tagStore.assignTagsToFiles(targetFileIds, [draggedTagId])
+    const tag = tagStore.getTagById(draggedTagId)
+    const replaced = result.replaced_files ?? 0
+    // 不可交叉维度的取值：后端替换了文件在该维度下原有的取值，本地 tag_ids 已由 assignTagsToFiles 同步
+    const facet = replaced > 0 ? facetAbove(draggedTagId) : undefined
+    ElMessage.success(
+      facet
+        ? `已把「${tag?.name || '未命名标签'}」设为文件的「${facet.name}」，替换了 ${replaced} 个文件原有的取值`
+        : targetFileIds.length > 1
+          ? `已为 ${targetFileIds.length} 个文件添加标签「${tag?.name || '未命名标签'}」`
+          : `已为文件添加标签「${tag?.name || '未命名标签'}」`
+    )
+  } catch (error: any) {
+    console.error('Failed to drop tag onto file:', error)
+    ElMessage.error(error?.response?.data?.detail || '拖拽标签到文件失败')
+  }
 }
 
 function closeContextMenu() {
@@ -1787,10 +1829,19 @@ function notifyRenamed(result: { renamed?: [number, string][] }) {
   border-radius: 6px;
   border: 1px solid transparent;
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: background-color var(--motion-fast) var(--ease-out), scale var(--motion-fast) var(--ease-out);
   /* 条目出现（展开父标签、搜索结果变化、切换工作区）时自左侧滑入。
      关键帧只有 from 且不保留结束态，不会覆盖管理模式拖拽排序写入的内联 transform/opacity。 */
   animation: th-slide-in-left var(--motion-base) var(--ease-out);
+}
+
+.tag-item.can-tag-file {
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.tag-item.can-tag-file:active {
+  scale: .98;
 }
 
 .tag-item.manage-item {
@@ -1803,7 +1854,7 @@ function notifyRenamed(result: { renamed?: [number, string][] }) {
   cursor: default;
 }
 
-.tag-item.library-passive[draggable="true"] {
+.tag-item.library-passive.can-tag-file {
   cursor: grab;
 }
 

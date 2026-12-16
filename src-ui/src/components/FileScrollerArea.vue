@@ -19,7 +19,7 @@
         :key="file.id"
         class="grid-cell"
         :class="{ 'file-drop-active': activeDropFileId === file.id }"
-        :style="cellDropStyle(file.id)"
+        :style="gridCellStyle"
         :data-file-id="file.id"
         :data-flip-key="`f:${file.id}`"
         role="option"
@@ -30,9 +30,6 @@
         draggable="true"
         @dragstart="$emit('file-dragstart', file, $event)"
         @dragend="$emit('file-dragend')"
-        @dragover.prevent.stop="$emit('file-drag-over', file.id, $event)"
-        @dragleave="$emit('file-drag-leave', file.id)"
-        @drop.prevent.stop="$emit('file-drop', file, $event)"
       >
         <FileCard
           v-if="cardVariant === 'file'"
@@ -46,7 +43,7 @@
           @dblclick="$emit('file-dblclick', file)"
           @contextmenu.prevent="$emit('file-contextmenu', file, $event)"
         />
-        <!-- 媒体库里换成媒体卡片；拖放仍由外层单元格接管，与文件卡片完全一致 -->
+        <!-- 媒体库里换成媒体卡片；拖放仍按外层单元格命中，与文件卡片完全一致 -->
         <MediaCard
           v-else
           :file="file"
@@ -61,15 +58,6 @@
           @dblclick="$emit('file-dblclick', file)"
           @contextmenu.prevent="$emit('file-contextmenu', file, $event)"
         />
-        <div
-          v-if="activeDropFileId === file.id && dragTagMeta"
-          class="tag-drop-badge"
-        >
-          <span class="tag-drop-badge-plus">+</span>
-          <span v-if="dragTagMeta.icon" class="tag-drop-badge-icon">{{ dragTagMeta.icon }}</span>
-          <span v-else class="tag-drop-badge-dot"></span>
-          <span class="tag-drop-badge-name">{{ dragTagMeta.name }}</span>
-        </div>
       </div>
     </div>
     </template>
@@ -98,13 +86,9 @@
       :tabindex="fileTabIndex(item.id)"
       @keydown="handleFileKey(item, $event)"
       :class="{ 'file-drop-active': activeDropFileId === item.id }"
-      :style="cellDropStyle(item.id)"
       draggable="true"
       @dragstart="$emit('file-dragstart', item, $event)"
       @dragend="$emit('file-dragend')"
-      @dragover.prevent.stop="$emit('file-drag-over', item.id, $event)"
-      @dragleave="$emit('file-drag-leave', item.id)"
-      @drop.prevent.stop="$emit('file-drop', item, $event)"
     >
       <FileListItem
         :file="item"
@@ -113,15 +97,6 @@
         @dblclick="$emit('file-dblclick', item)"
         @contextmenu.prevent="$emit('file-contextmenu', item, $event)"
       />
-      <div
-        v-if="activeDropFileId === item.id && dragTagMeta"
-        :class="['tag-drop-badge', listBadgeModifier ? 'tag-drop-badge--list' : '']"
-      >
-        <span class="tag-drop-badge-plus">+</span>
-        <span v-if="dragTagMeta.icon" class="tag-drop-badge-icon">{{ dragTagMeta.icon }}</span>
-        <span v-else class="tag-drop-badge-dot"></span>
-        <span class="tag-drop-badge-name">{{ dragTagMeta.name }}</span>
-      </div>
     </div>
     </template>
     <template v-if="$slots.after" #after><slot name="after" /></template>
@@ -138,7 +113,6 @@ import FileCard from './FileCard.vue'
 import FileListItem from './FileListItem.vue'
 import MediaCard from './library/MediaCard.vue'
 import type { CardStyle, FileSummary } from '../types'
-import type { TagDragMeta } from '../utils/drag'
 import type { CSSProperties } from 'vue'
 
 interface GridRow {
@@ -157,9 +131,6 @@ const props = withDefaults(defineProps<{
   selectedIds: Set<number>
   multiSelectMode: boolean
   activeDropFileId: number | null
-  dragTagMeta: TagDragMeta | null
-  /** list 模式下 badge 是否使用 --list 修饰类（all 模式为 true） */
-  listBadgeModifier?: boolean
   /** 网格里用哪种卡片：file 是通用的文件卡片，其余是媒体库的媒体卡片（按卡片样式的封面比例） */
   cardVariant?: 'file' | CardStyle
 }>(), {
@@ -175,9 +146,6 @@ const emit = defineEmits<{
   (e: 'file-click', fileId: number, evt: MouseEvent): void
   (e: 'file-dblclick', file: FileSummary): void
   (e: 'file-contextmenu', file: FileSummary, evt: MouseEvent): void
-  (e: 'file-drag-over', fileId: number, evt: DragEvent): void
-  (e: 'file-drag-leave', fileId: number): void
-  (e: 'file-drop', file: FileSummary, evt: DragEvent): void
   (e: 'file-dragstart', file: FileSummary, evt: DragEvent): void
   (e: 'file-dragend'): void
   (e: 'checkbox-click', fileId: number): void
@@ -312,17 +280,4 @@ function observeBeforeSlot() {
 // 网格与列表各是一个 RecycleScroller，切换视图时实例会换
 watch(scrollerInst, () => { void nextTick(observeBeforeSlot) }, { flush: 'post' })
 onBeforeUnmount(() => beforeObserver?.disconnect())
-
-// 把拖拽中的标签颜色作为 CSS 变量注入到当前作为 drop 目标的单元格上，
-// 让 drop 高亮（外发光、轮廓、徽章背景）都用该标签颜色，便于一眼识别正在添加的是哪个标签。
-function cellDropStyle(fileId: number): CSSProperties {
-  const isActive = props.activeDropFileId === fileId
-  const tagColor = props.dragTagMeta?.color || '#409EFF'
-  if (props.viewMode === 'grid') {
-    return isActive
-      ? { ...props.gridCellStyle, '--tag-color': tagColor } as CSSProperties
-      : props.gridCellStyle
-  }
-  return isActive ? ({ '--tag-color': tagColor } as CSSProperties) : {}
-}
 </script>

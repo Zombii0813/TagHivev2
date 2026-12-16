@@ -1426,7 +1426,7 @@ try {
   })
   await test('UI-08-10: dropped files and folders are read through entries, not disk paths', async () => {
     const { collectDroppedItems, isExternalFileDrag } = await server.ssrLoadModule('/src/utils/externalDrop.ts')
-    const { setTagDragData, clearTagDragState, TAG_DRAG_MIME } = await server.ssrLoadModule('/src/utils/drag.ts')
+    const { TAG_DRAG_MIME } = await server.ssrLoadModule('/src/utils/drag.ts')
     const fileEntry = (name, broken = false) => ({
       isFile: true, name, file: (resolve, reject) => broken ? reject(new Error('gone')) : resolve({ name, size: 3 }),
     })
@@ -1463,13 +1463,6 @@ try {
     // 应用内的标签拖拽、文件拖拽即使带着 Files 也不算外部拖入
     assert.equal(isExternalFileDrag(drag(['Files', TAG_DRAG_MIME])), false)
     assert.equal(isExternalFileDrag(drag(['Files', 'application/x-taghive-items'])), false)
-    const previousDocument = globalThis.document
-    globalThis.document = { createElement: () => ({ style: {}, appendChild() {}, remove() {} }), body: { appendChild() {} } }
-    try {
-      setTagDragData({ dataTransfer: { setData() {}, setDragImage() {} } }, 5, { name: '标签' })
-      assert.equal(isExternalFileDrag(drag(['Files'])), false)
-    } finally { clearTagDragState(); globalThis.document = previousDocument }
-    assert.equal(isExternalFileDrag(drag(['Files'])), true)
   })
   await test('UI-08-10 / DLG-08: dropped items are copied into renamed folders, with failures, stop and cancel reported', async () => {
     const { useExternalImport } = await server.ssrLoadModule('/src/composables/useExternalImport.ts')
@@ -1549,10 +1542,92 @@ try {
       assert.equal(gates.length, 4); assert.equal(state.running.value, false)
     } finally { fileApi.createUploadFolders = previous.folders; fileApi.uploadFile = previous.upload }
   })
+  await test('UI-02-06 → UI-08-03: pointer drag assigns tags without native drag or accidental filtering', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const panel = await readFile(new URL('../src/views/TagPanel.vue', import.meta.url), 'utf8')
+    assert.match(panel, /@pointerdown="handleTagPointerDown/)
+    assert.doesNotMatch(panel, /@dragstart|:draggable=/)
+    const { activeDropFileId, dragTagMeta, tagPointer } = await server.ssrLoadModule('/src/utils/drag.ts')
+    const { isExternalFileDrag } = await server.ssrLoadModule('/src/utils/externalDrop.ts')
+    const store = useFileStore(), tags = useTagStore()
+    store.activeTab.browseMode = 'explorer'
+    store.activeTab.files = [1, 2, 3].map(id => ({ id, name: id + '.txt', tag_ids: [] }))
+    store.selectFile(1); store.selectFile(2, true)
+    const tag = { id: 7, name: '待处理', color: '#427eca' }
+    tags.tags = [tag]
+    const browser = fakeBrowserGlobals()
+    const { state, stop } = await setupActions('/src/views/TagPanel.vue')
+    const previous = { batchAssign: tagApi.batchAssign, getAll: tagApi.getAll, success: ElMessage.success }
+    const calls = [], source = new EventTarget()
+    let captured = false
+    const highlights = []
+    source.setPointerCapture = () => { captured = true }
+    source.hasPointerCapture = () => captured
+    source.releasePointerCapture = () => { captured = false }
+    const start = () => state.handleTagPointerDown(tag, {
+      pointerId: 1, isPrimary: true, button: 0, currentTarget: source,
+      target: fakeTarget('.tag-item'), clientX: 0, clientY: 0,
+    })
+    const send = (type, x) => source.dispatchEvent(Object.assign(new Event(type), { pointerId: 1, clientX: x, clientY: 0 }))
+    try {
+      globalThis.window = new EventTarget()
+      document.elementFromPoint = x => x > 0 ? {
+        closest: selector => selector.endsWith('[data-file-id]') ? {
+          dataset: { fileId: String(x / 10) }, animate: () => highlights.push(x / 10),
+        } : null,
+      } : null
+      tagApi.getAll = async () => [tag]
+      tagApi.batchAssign = async (files, ids) => { calls.push([files, ids]); return { success: true } }
+      ElMessage.success = () => {}
+      start(); send('pointermove', 2); send('pointerup', 2)
+      assert.equal(state.tagDrag.didDrag(tag.id), false)
+      assert.equal(calls.length, 0)
+
+      start(); send('pointermove', 10)
+      assert.equal(dragTagMeta.value.name, tag.name)
+      assert.deepEqual(tagPointer.value, { x: 10, y: 0, dropped: false })
+      assert.equal(activeDropFileId.value, 1)
+      assert.equal(isExternalFileDrag({ dataTransfer: { types: ['Files'] } }), false)
+      // 快速划到未选中的文件上松手，不能沿用悬停时的多选集合。
+      send('pointerup', 30); await settle()
+      state.handleTagItemClick({ tag }, {})
+      assert.equal(tags.selectedTagIds.size, 0)
+      assert.deepEqual(calls, [[[3], [7]]])
+      assert.deepEqual(store.files.map(file => file.tag_ids), [[], [], [7]])
+      assert.equal(activeDropFileId.value, null)
+      assert.equal(captured, false)
+      assert.deepEqual(tagPointer.value, { x: 30, y: 0, dropped: true })
+      assert.deepEqual(highlights, [3])
+      // 系统要求减少动态效果时，仍要完成批量写入。
+      window.matchMedia = () => ({ matches: true })
+      start(); send('pointermove', 20); send('pointerup', 20); await settle()
+      assert.deepEqual(highlights, [3])
+      delete window.matchMedia
+      assert.deepEqual(calls[1], [[1, 2], [7]])
+      assert.deepEqual(store.files.map(file => file.tag_ids), [[7], [7], [7]])
+
+      for (const cancel of [
+        () => send('pointerup', 0), () => send('pointercancel', 10), () => send('lostpointercapture', 10),
+        () => window.dispatchEvent(new Event('blur')),
+        () => window.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' })),
+      ]) {
+        start(); send('pointermove', 10); cancel(); send('pointerup', 10)
+        assert.equal(dragTagMeta.value, null)
+        assert.equal(activeDropFileId.value, null)
+        assert.equal(tagPointer.value.dropped, false)
+        assert.deepEqual(highlights, [3])
+      }
+      assert.equal(calls.length, 2)
+    } finally {
+      tagApi.batchAssign = previous.batchAssign; tagApi.getAll = previous.getAll
+      ElMessage.success = previous.success
+      stop(); await browser.restore()
+    }
+  })
   await test('UI-08: external drops are caught in the capture phase, copied by content and refused in libraries', async () => {
     const { readFile } = await import('node:fs/promises')
     const view = await readFile(new URL('../src/views/BrowserView.vue', import.meta.url), 'utf8')
-    // 文件卡片的 dragover/drop 会 stopPropagation：外部拖入必须在捕获阶段接
+    // 目录卡片的 dragover/drop 会 stopPropagation：外部拖入必须在捕获阶段接
     for (const binding of ['@dragenter.capture="handleExternalDragOver"', '@dragover.capture="handleExternalDragOver"', '@drop.capture="handleExternalDrop"']) {
       assert.ok(view.includes(binding), binding)
     }

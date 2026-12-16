@@ -1,5 +1,5 @@
 // 文件/文件夹拖拽工具：用于把文件或文件夹拖到文件夹树节点完成移动/复制。
-// 与「标签拖到文件」(utils/drag.ts) 使用不同的 MIME 与全局状态，互不干扰。
+// 与「标签拖到文件」(utils/drag.ts) 的指针交互互不干扰。
 
 export const ITEM_DRAG_MIME = 'application/x-taghive-items'
 
