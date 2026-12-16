@@ -20,6 +20,8 @@ import logging
 from pathlib import Path
 from typing import Iterator, Optional, Tuple
 
+from .media_reader import open_media
+
 logger = logging.getLogger(__name__)
 
 # 浏览器 <video> 能直接解码的编码名（转封装即可，无需重编码）
@@ -49,7 +51,7 @@ def probe_codecs(path: Path) -> Tuple[Optional[str], Optional[str]]:
         return None, None
 
     try:
-        with av.open(str(path)) as container:
+        with open_media(path) as source, av.open(source) as container:
             vcodec = (
                 container.streams.video[0].codec_context.name
                 if container.streams.video
@@ -131,11 +133,15 @@ def stream_fmp4(path: Path) -> Iterator[bytes]:
 
 def _run_pipeline(av, path: Path, copy_video: bool, copy_audio: bool) -> Iterator[bytes]:
     """执行 demux→(copy|encode)→mux fMP4 的流水线并分块产出字节。"""
+    with open_media(path) as source, av.open(source) as in_container:
+        yield from _mux_fragments(av, in_container, path, copy_video, copy_audio)
+
+
+def _mux_fragments(av, in_container, path: Path, copy_video: bool, copy_audio: bool) -> Iterator[bytes]:
+    """将已打开的媒体流编码或转封装，客户端中断时释放输出容器。"""
     sink = _ByteSink()
-    in_container = None
     out_container = None
     try:
-        in_container = av.open(str(path))
         out_container = av.open(sink, mode="w", format="mp4", options=_FMP4_OPTIONS)
 
         in_video = in_container.streams.video[0]
@@ -198,11 +204,6 @@ def _run_pipeline(av, path: Path, copy_video: bool, copy_audio: bool) -> Iterato
         if out_container is not None:
             try:
                 out_container.close()
-            except Exception:
-                pass
-        if in_container is not None:
-            try:
-                in_container.close()
             except Exception:
                 pass
 

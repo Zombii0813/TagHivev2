@@ -36,6 +36,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
+from ..utils.media_reader import open_media
 from ..utils.video_frame import extract_video_frame
 from ..utils.file_types import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 
@@ -87,7 +88,7 @@ class WebPConverter:
     ) -> bool:
         """将图片转换为 WebP 格式"""
         try:
-            with Image.open(source) as img:
+            with open_media(source) as reader, Image.open(reader) as img:
                 # 转换为 RGB（处理透明图片）
                 if img.mode in ("RGBA", "P"):
                     # 使用白色背景
@@ -216,7 +217,7 @@ class MultiSizeThumbnailGenerator:
     ) -> Optional[str]:
         """生成图片缩略图"""
         try:
-            with Image.open(source) as img:
+            with open_media(source) as reader, Image.open(reader) as img:
                 return self._fit_and_save(img, target, size)
         except Exception as e:
             logger.error(f"Failed to generate image thumbnail: {e}")

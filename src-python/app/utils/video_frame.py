@@ -13,6 +13,8 @@ from typing import Optional
 
 from PIL import Image
 
+from .media_reader import open_media
+
 logger = logging.getLogger(__name__)
 
 
@@ -39,7 +41,7 @@ def extract_video_frame(
         return None
 
     try:
-        with av.open(str(path)) as container:
+        with open_media(path) as source, av.open(source) as container:
             if not container.streams.video:
                 return None
 
@@ -83,7 +85,7 @@ def _decode_from_start(path: Path):
     try:
         import av
 
-        with av.open(str(path)) as container:
+        with open_media(path) as source, av.open(source) as container:
             if not container.streams.video:
                 return None
             stream = container.streams.video[0]

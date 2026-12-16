@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .media_reader import open_media
+
 logger = logging.getLogger(__name__)
 
 # 视频和音频文件扩展名 —— 统一复用 file_types 中的权威定义，避免多处分歧
@@ -96,7 +98,7 @@ def _probe_with_pyav(path: Path) -> MediaInfoResult:
         return MediaInfoResult()
 
     try:
-        with av.open(str(path)) as container:
+        with open_media(path) as source, av.open(source) as container:
             duration: Optional[float] = None
             if container.duration:
                 # container.duration 以 av.time_base（微秒）为单位
@@ -135,7 +137,8 @@ def _probe_with_mediainfo(path: Path) -> MediaInfoResult:
     try:
         from pymediainfo import MediaInfo
 
-        media_info = MediaInfo.parse(str(path))
+        with open_media(path) as source:
+            media_info = MediaInfo.parse(source)
         duration: Optional[float] = None
         width: Optional[int] = None
         height: Optional[int] = None

@@ -18,6 +18,7 @@ from mimetypes import guess_type
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
+from .preview import PreviewResponse
 from sqlalchemy.orm import Session, selectinload
 
 from sqlalchemy import delete, select
@@ -681,7 +682,8 @@ def get_file_preview(
         }
         mime_type = mime_mapping.get(ext, 'application/octet-stream')
 
-    return FileResponse(
+    response = PreviewResponse if os.name == "nt" else FileResponse
+    return response(
         path=str(file_path),
         media_type=mime_type,
         filename=file.name,
@@ -940,6 +942,7 @@ def rename_file(
 
     with filesystem_transaction(repo) as changes:
         try:
+            source = old_path
             plan = _rename_plan(old_path, new_path, payload.with_cover)
             for source, target in plan:
                 _rename_with_retry(source, target)
@@ -952,7 +955,7 @@ def rename_file(
                 repo.rename_cover_paths(plan)
         except OSError as exc:
             if getattr(exc, "winerror", None) == 32:
-                raise HTTPException(status_code=409, detail="文件仍被占用，关闭播放或预览后重试") from exc
+                raise HTTPException(status_code=409, detail=f"「{source.name}」仍被占用，关闭占用它的程序后重试") from exc
             raise HTTPException(status_code=500, detail=f"Failed to rename file: {exc}") from exc
 
     # 重命名仅改变文件名，不影响目录结构本身，但 folder_tree 节点文件计数无变化；

@@ -21,6 +21,7 @@ from typing import Optional, List, Dict, Callable
 from PIL import Image
 
 from ..config import settings
+from ..utils.media_reader import open_media
 from ..utils.video_frame import extract_video_frame
 from ..utils.file_types import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 # 异步缩略图生成模块（用于高级功能）
@@ -120,7 +121,7 @@ class ThumbnailService:
     ) -> Optional[str]:
         """生成图片缩略图（方形规格铺方形画布，原比例规格不铺底），保持清晰度"""
         try:
-            with Image.open(source) as img:
+            with open_media(source) as reader, Image.open(reader) as img:
                 return self._fit_and_save(img, target, size)
         except Exception as e:
             logger.error(f"Failed to generate image thumbnail: {e}")
