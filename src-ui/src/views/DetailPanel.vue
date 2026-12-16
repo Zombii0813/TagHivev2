@@ -40,7 +40,7 @@
           @click="thumb.retry"
         >预览失败，重试</button>
         <video
-          v-if="selectedFile.type === 'video'"
+          v-if="previewVideoId !== null"
           ref="videoRef"
           :key="previewUrl"
           :src="previewUrl"
@@ -322,11 +322,20 @@ const selectedFile = computed(() => {
 
 // 预览用原比例的 xl-fit（800px，不铺深色底）：铺满 280–480px 宽的详情栏，高 DPR 下也清晰
 const thumb = useThumbnail(selectedFile, 'xl-fit')
+const previewVideoId = computed(() => {
+  const file = selectedFile.value
+  return file?.type === 'video' && file.id !== fileStore.renamingFileId ? file.id : null
+})
+
 /** 停掉预览视频并断开媒体流 */
 function releaseVideo() {
   const video = videoRef.value
   if (video) { video.pause(); video.removeAttribute('src'); video.load() }
 }
+// 在 Vue 替换或移除旧元素前断开流，避免 Windows 继续锁住刚切走或正在改名的视频。
+watch(previewVideoId, (_, previous) => {
+  if (previous !== null) releaseVideo()
+})
 onBeforeUnmount(() => {
   releaseVideo()
   mediaRequestId = null
@@ -547,11 +556,9 @@ watch(() => selectedFile.value, (file) => {
 })
 
 // 换了活动文件：收起路径气泡，预览比例改用新文件的（列表刷新换成同一文件的新对象时不动）
-watch(() => selectedFile.value?.id ?? null, id => {
+watch(() => selectedFile.value?.id ?? null, () => {
   hidePathPopover()
   naturalRatio.value = null
-  // 清空选择后组件不再卸载：没有活动文件时主动释放播放器（pre 时机，videoRef 还指着旧元素）
-  if (id === null) releaseVideo()
 })
 
 // 详情始终跟随最后点选的活动文件，多选数量变化不影响预览和媒体信息。

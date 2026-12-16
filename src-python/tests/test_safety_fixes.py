@@ -286,6 +286,65 @@ def test_unreachable_root_keeps_index_and_tags(tmp_db, tmp_path: Path):
         session.close()
 
 
+@pytest.mark.skipif(not WINDOWS, reason="需要 Windows 文件共享锁")
+@pytest.mark.parametrize("release", [True, False])
+async def test_rename_while_preview_is_closing(repo: Repo, tmp_path: Path, monkeypatch, release: bool):
+    """预览延迟关闭时自动重试，持续占用时保留原文件与索引。"""
+    from app.api import routes
+    from app.api.models import FileRenameRequestDTO
+
+    source = _make_file(tmp_path, "a.mp4")
+    target = tmp_path / "b.mp4"
+    file_id = _index(repo, source).id
+    repo.session.commit()
+    payload = FileRenameRequestDTO(new_name=target.name)
+    waits = []
+    with source.open("rb") as preview:
+        def wait(delay: float) -> None:
+            """用首次退避模拟浏览器断开流，避免测试依赖线程调度。"""
+            waits.append(delay)
+            if release:
+                preview.close()
+
+        monkeypatch.setattr(routes, "time", SimpleNamespace(sleep=wait))
+        if release:
+            result = await routes.rename_file(file_id, payload, repo=repo)
+            assert len(waits) == 1 and result.id == file_id
+            assert target.read_bytes() == b"x" and not source.exists()
+        else:
+            with pytest.raises(HTTPException) as error:
+                await routes.rename_file(file_id, payload, repo=repo)
+            assert error.value.status_code == 409 and 0 < sum(waits) < 1
+            assert source.read_bytes() == b"x" and not target.exists()
+    repo.session.expire_all()
+    assert Path(repo.get_file_by_id(file_id).path) == (target if release else source)
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows 改名不覆盖已有目标")
+async def test_rename_preserves_concurrent_target(repo: Repo, tmp_path: Path, monkeypatch):
+    """检查后才出现的同名文件不能被重试或失败补偿删除。"""
+    from app.api import routes
+    from app.api.models import FileRenameRequestDTO
+
+    source = _make_file(tmp_path, "a.mp4")
+    target = tmp_path / "b.mp4"
+    file_id = _index(repo, source).id
+    repo.session.commit()
+    original = Path.rename
+
+    def create_before_rename(path: Path, dest: Path) -> Path:
+        """模拟另一个进程抢先创建目标文件。"""
+        dest.write_bytes(b"other")
+        return original(path, dest)
+
+    monkeypatch.setattr(Path, "rename", create_before_rename)
+    monkeypatch.setattr(routes, "time", SimpleNamespace(sleep=lambda _: pytest.fail("非共享冲突不应重试")))
+    with pytest.raises(HTTPException) as error:
+        await routes.rename_file(file_id, FileRenameRequestDTO(new_name=target.name), repo=repo)
+    assert isinstance(error.value.__cause__, FileExistsError)
+    assert source.read_bytes() == b"x" and target.read_bytes() == b"other"
+
+
 # ---------------------------------------------------------------- C5 大小写改名补偿
 
 

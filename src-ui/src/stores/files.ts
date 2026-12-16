@@ -538,6 +538,8 @@ export const useFileStore = defineStore('files', () => {
     get: () => activeTab.value.selectedIds,
     set: (v) => { activeTab.value.selectedIds = v },
   })
+  // 仅提交重命名期间暂停该文件的预览，不改变选择和标签页状态。
+  const renamingFileId = ref<number | null>(null)
   const activeId = computed<number | null>({
     get: () => activeTab.value.activeId,
     set: (v) => { activeTab.value.activeId = v },
@@ -2479,6 +2481,7 @@ export const useFileStore = defineStore('files', () => {
     files,
     selectedIds,
     activeId,
+    renamingFileId,
     searchQuery,
     totalCount,
     hasMore,

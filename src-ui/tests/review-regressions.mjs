@@ -422,17 +422,20 @@ try {
       store.clearSelection(); await nextTick()
       assert.deepEqual(cleared, ['pause', 'removeAttribute:src', 'load'])
       assert.ok(!state.selectedFile.value)
-      // 换选另一个文件：行为不变，不在这里释放
+      // 键盘连续换选也要断开上一个文件的流
       store.selectFile(2); await nextTick()
       const switched = []
       state.videoRef.value = fakeVideo(switched)
       store.selectFile(3); await nextTick()
-      assert.equal(state.selectedFile.value.id, 3); assert.deepEqual(switched, [])
+      assert.equal(state.selectedFile.value.id, 3)
+      assert.deepEqual(switched, ['pause', 'removeAttribute:src', 'load'])
+      const folder = []
+      state.videoRef.value = fakeVideo(folder)
       // 选中目录让文件详情让位时同样释放
       store.activeTab.browseMode = 'explorer'
       store.activeTab.childDirs = [{ name: 'a', path: 'W/a', file_count: 0, cover_file_ids: [], cover_files: [], cover_path: null }]
       store.selectFolder('W/a'); await nextTick()
-      assert.ok(!state.selectedFile.value); assert.deepEqual(switched, ['pause', 'removeAttribute:src', 'load'])
+      assert.ok(!state.selectedFile.value); assert.deepEqual(folder, ['pause', 'removeAttribute:src', 'load'])
     } finally { stop() }
   })
   await test('R02: detail save freezes file and tag IDs across selection changes', async () => {
@@ -1012,6 +1015,47 @@ try {
       },
     }
   }
+  await test('DLG-06: release video before rename, submit once and restore preview on failure or success', async () => {
+    const store = useFileStore()
+    store.activeTab.files = [{ id: 1, name: 'a.mp4', path: 'W/a.mp4', type: 'video', width: 640, height: 360, tag_ids: [] }]
+    store.selectFile(1)
+    const browser = fakeBrowserGlobals()
+    const view = await setupBrowserView()
+    const detail = await setupActions('/src/views/DetailPanel.vue')
+    const { state } = view
+    const previous = { rename: fileApi.rename, error: ElMessage.error }
+    const events = []
+    try {
+      ElMessage.error = message => events.push(message)
+      store.reloadCurrentView = async () => events.push('refresh')
+      detail.state.videoRef.value = {
+        pause: () => events.push('pause'),
+        removeAttribute: key => events.push('remove:' + key),
+        load: () => events.push('load'),
+      }
+      state.handleGlobalKeyDown(keyEvent('F2', fakeTarget('.browser-view')))
+      assert.equal(state.showRenameDialog.value, true)
+      assert.equal(detail.state.previewVideoId.value, 1)
+      state.renameNewName.value = 'b.mp4'
+      fileApi.rename = async (id, name) => {
+        events.push([id, name, detail.state.previewVideoId.value])
+        throw { response: { data: { detail: '文件仍被占用' } } }
+      }
+      await Promise.all([state.confirmRename(), state.confirmRename()])
+      assert.deepEqual(events, ['pause', 'remove:src', 'load', [1, 'b.mp4', null], '文件仍被占用'])
+      assert.equal(state.showRenameDialog.value, true)
+      assert.equal(detail.state.previewVideoId.value, 1)
+      events.length = 0
+      fileApi.rename = async id => events.push([id, detail.state.previewVideoId.value])
+      await state.confirmRename()
+      assert.deepEqual(events, ['pause', 'remove:src', 'load', [1, null], 'refresh'])
+      assert.equal(state.showRenameDialog.value, false)
+      assert.equal(detail.state.previewVideoId.value, 1)
+    } finally {
+      fileApi.rename = previous.rename; ElMessage.error = previous.error
+      detail.stop(); view.stop(); await browser.restore()
+    }
+  })
   await test('UI-08-06: a pending folder click stays on its tab and level, and file selections or navigation cancel it', async () => {
     const store = useFileStore()
     const tab = store.activeTab

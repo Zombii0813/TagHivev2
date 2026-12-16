@@ -2992,6 +2992,11 @@ async function confirmRename() {
       try { await ElMessageBox.confirm('更改扩展名可能导致文件无法正确打开，仍要更改吗？', '更改扩展名', { type: 'warning' }) }
       catch { return }
     }
+    // 回车和点击共用此入口。等详情栏断开媒体流，再让后端改名。
+    if (file.type === 'video') {
+      fileStore.renamingFileId = file.id
+      await nextTick()
+    }
     await fileApi.rename(file.id, name)
     showRenameDialog.value = false
     ElMessage.success('重命名成功')
@@ -3000,6 +3005,7 @@ async function confirmRename() {
     const msg = error?.response?.data?.detail || '重命名失败'
     ElMessage.error(msg)
   } finally {
+    fileStore.renamingFileId = null
     renameSubmitting.value = false
   }
 }

@@ -9,6 +9,7 @@ from ..utils.ignore import should_ignore
 
 import errno
 import os
+import time
 from pathlib import Path
 import shutil
 from datetime import datetime, timezone
@@ -870,6 +871,24 @@ def delete_file(
     return result
 
 
+def _rename_with_retry(source: Path, target: Path) -> None:
+    """等待 Windows 释放刚断开的预览句柄，其他错误立即上抛。
+
+    Args:
+        source: 原文件路径。
+        target: 同目录下的新路径。
+    """
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        try:
+            source.rename(target)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 32:
+                raise
+            time.sleep(delay)
+    source.rename(target)
+
+
 @router.put("/files/{file_id}/rename", response_model=FileSummaryDTO)
 @threaded
 def rename_file(
@@ -895,10 +914,13 @@ def rename_file(
 
     with filesystem_transaction(repo) as changes:
         try:
-            changes.append((old_path, new_path))
-            old_path.rename(new_path)
-        except Exception as exc:
+            _rename_with_retry(old_path, new_path)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 32:
+                raise HTTPException(status_code=409, detail="文件仍被占用，关闭播放或预览后重试") from exc
             raise HTTPException(status_code=500, detail=f"Failed to rename file: {exc}") from exc
+        # 只有已完成的改名才需要补偿，避免失败时误删其他进程刚创建的同名文件。
+        changes.append((old_path, new_path))
 
         meta = build_file_meta(new_path)
         file_row = repo.upsert_file(meta, existing_id=file.id)
