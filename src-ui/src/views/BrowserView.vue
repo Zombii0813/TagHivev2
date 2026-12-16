@@ -536,7 +536,7 @@
         @keyup.enter="confirmRename"
       />
       <p v-if="renameError" role="alert">{{ renameError }}</p>
-      <p v-if="renameWithCover">同目录下的同名图片会一起改名，保留各自的扩展名。</p>
+      <p v-if="renameWithCover">同目录下的同名图片将同步更换命名。</p>
       <template #footer>
         <el-button :disabled="renameSubmitting" @click="showRenameDialog = false">取消</el-button>
         <el-button type="primary" :loading="renameSubmitting" :disabled="!!renameError" @click="confirmRename">确定</el-button>

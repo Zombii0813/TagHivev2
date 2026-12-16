@@ -223,6 +223,9 @@ def main():
         "app.main:socket_app",
         host=host,
         port=port,
+        # Windows 客户端提前重置连接时，Proactor 的 shutdown() 可能抛出
+        # WinError 10054，中断后续的套接字关闭和服务端连接清理。
+        loop="asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto",
         reload=False,
         log_level="info",
         access_log=False,  # 媒体查询参数含会话凭据，禁止写入访问日志。

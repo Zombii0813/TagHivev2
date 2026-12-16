@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -21,6 +22,22 @@ from app.core.indexer import build_file_meta
 from app.core.search import SearchQuery
 from app.db.models import Tag
 from app.services.scan_service import ScanService
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="仅 Windows 使用 Proactor")
+def test_windows_sidecar_uses_selector_loop(monkeypatch):
+    """验证 Uvicorn 实际启动的循环避开 Proactor 断连时的 WinError 10054。"""
+    import uvicorn
+    from app.main import main
+
+    async def check_loop(server, sockets=None):
+        """在 Uvicorn 创建的事件循环内检查类型，不监听端口。"""
+        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+        server.started = True
+
+    monkeypatch.delenv("TAGHIVE_PARENT_PID", raising=False)
+    monkeypatch.setattr(uvicorn.Server, "serve", check_loop)
+    main()
 
 
 def indexed_file(repo, path, tags=()):
