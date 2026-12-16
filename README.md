@@ -25,11 +25,12 @@
 
 ## 技术架构
 
-| 层 | 技术 | 职责 |
-| --- | --- | --- |
-| 前端 | Vue 3 + TypeScript、Element Plus、Pinia | 界面，通过 `/api` 与 `/socket.io` 调用后端 |
-| 外壳 | Tauri 2（Rust） | 窗口、系统对话框、Python Sidecar 进程管理 |
-| 后端 | Python FastAPI、Socket.IO、SQLAlchemy + SQLite、Watchdog、Pillow、PyAV | 数据库、文件扫描与监控、缩略图 |
+
+| 层   | 技术                                                                   | 职责                                       |
+| ------ | ------------------------------------------------------------------------ | -------------------------------------------- |
+| 前端 | Vue 3 + TypeScript、Element Plus、Pinia                                | 界面，通过 `/api` 与 `/socket.io` 调用后端 |
+| 外壳 | Tauri 2（Rust）                                                        | 窗口、系统对话框、Python Sidecar 进程管理  |
+| 后端 | Python FastAPI、Socket.IO、SQLAlchemy + SQLite、Watchdog、Pillow、PyAV | 数据库、文件扫描与监控、缩略图             |
 
 ## 快速开始
 
@@ -177,7 +178,14 @@ cargo tauri build
 
 ### 版本号
 
-发布版本号有三处，需保持一致：`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-python/pyproject.toml` 的 `version`。
+在项目根目录运行以下命令，同步更新 Tauri、Cargo 和 Python 的发布版本号及锁文件。
+
+```bash
+python scripts/bump_version.py                  # 查看当前版本
+python scripts/bump_version.py patch --dry-run  # 预览变更
+python scripts/bump_version.py patch            # 递增修订号，也可用 minor 或 major
+python scripts/bump_version.py 0.18.0           # 指定版本
+```
 
 ## 项目结构
 
