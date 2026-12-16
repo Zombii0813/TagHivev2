@@ -34,7 +34,7 @@ TagHive 是一款基于标签的桌面文件管理工具。
 ## 界面
 
 - 修改界面前先看 [界面布局说明](docs/ui-layout.html)，按固定的模块编号定位涉及区域
-- 布局、显示条件或职责变化时，改命名源 `scripts/ui_module_registry.py`，再在项目根目录运行 `src-python/.venv/Scripts/python.exe scripts/build_optimization_results.py` 重新生成。`docs/ui-layout.html` 是生成文档，不手改；已有的模块编号不变
+- 布局、显示条件或职责变化时，改命名源 `scripts/ui_module_registry.py`，再在项目根目录运行 `src-python/.venv/Scripts/python.exe scripts/build_ui_layout.py` 重新生成。`docs/ui-layout.html` 是生成文档，不手改；已有的模块编号不变
 - 界面文案保持简短：只说发生了什么、需要做什么，不写客套话（「请您」「非常抱歉」「温馨提示」），不重复标题与上下文；不可逆操作的确认文案必须写明后果
 
 ## 常用命令

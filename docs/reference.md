@@ -46,14 +46,14 @@ npm.cmd run build
 cd ..
 src-python/.venv/Scripts/python.exe scripts/benchmark_review.py
 src-python/.venv/Scripts/python.exe scripts/benchmark_review.py --scenario media-library
-src-python/.venv/Scripts/python.exe scripts/build_optimization_results.py
+src-python/.venv/Scripts/python.exe scripts/build_ui_layout.py
 ```
 
-基准仅使用临时合成库。不带参数时跑搜索场景，输出到 `reports/optimization-benchmark-2026-11-12.json`；`--scenario media-library` 跑媒体库场景（10 万个视频、3 个维度共 2000 个取值，测取值墙、带一个条件的计数、两组条件的文件首屏），输出到 `reports/media-library-benchmark-2026-11-18.json`。媒体库场景 2026-11-18 优化后，三项 P95 分别为 7.51、2.59、83.0 ms，按原定测法（重复请求命中计数与当页缓存）达到 150 ms 的目标；每次请求前清空查询缓存（相当于写入之后的第一次请求）时分别为 440.52、1031.93、251.01 ms，仍超过目标。优化前（2026-11-17）三项 P95 为 1139.5、13896.85、609.23 ms，结果留在 `reports/media-library-benchmark-2026-11-17.json`。详见 [媒体库实施计划](../plan/feature-media-library-1.md) 第 9 节。结果 HTML 为 `reports/taghive-optimization-results-2026-11-12.html`。审查优化的阶段清单见 [实施计划](../plan/refactor-review-2026-11-12.md)。`reports/` 保持现有 Git 忽略规则。
+基准仅使用临时合成库。不带参数时跑搜索场景，输出到 `reports/optimization-benchmark-2026-11-12.json`；`--scenario media-library` 跑媒体库场景（10 万个视频、3 个维度共 2000 个取值，测取值墙、带一个条件的计数、两组条件的文件首屏），输出到 `reports/media-library-benchmark-2026-11-18.json`。媒体库场景 2026-11-18 优化后，三项 P95 分别为 7.51、2.59、83.0 ms，按原定测法（重复请求命中计数与当页缓存）达到 150 ms 的目标；每次请求前清空查询缓存（相当于写入之后的第一次请求）时分别为 440.52、1031.93、251.01 ms，仍超过目标。优化前（2026-11-17）三项 P95 为 1139.5、13896.85、609.23 ms，结果留在 `reports/media-library-benchmark-2026-11-17.json`。详见 [媒体库实施计划](../plan/feature-media-library-1.md) 第 9 节。审查优化的阶段清单见 [实施计划](../plan/refactor-review-2026-11-12.md)。`reports/` 保持现有 Git 忽略规则。
 
 媒体库的设计与取舍、任务清单、实施结果以及与计划不一致的地方见 [媒体库实施计划](../plan/feature-media-library-1.md)。
 
-界面布局说明位于 [docs/ui-layout.html](ui-layout.html)，可直接用浏览器打开。该独立 HTML 迁移自优化结果报告中的界面说明，保留原有可点击布局图、样式、全部 85 个模块的编号、职责、显示条件及代码定位，并附有后续修改的维护方式。后续可直接指定“UI-09 文件详情栏”“UI-03-02 文件搜索框”或“DLG-04 批量标签管理弹窗”等模块名称。命名源统一维护在 `scripts/ui_module_registry.py`，运行上述报告生成命令会同步更新布局说明和报告。
+界面布局说明位于 [docs/ui-layout.html](ui-layout.html)，用浏览器打开：按工作区、多选、资源管理器、媒体库等 9 种状态画出界面示意图，悬停看模块编号与简述，点击看所属、入口、代码位置与完整说明；弹窗与右键菜单在索引里标出入口，点入口会在示意图上标出。全部 85 个模块的命名、简述与入口维护在 `scripts/ui_module_registry.py`，运行 `scripts/build_ui_layout.py` 重新生成；生成时校验编号、源码锚点，以及示意图与命名表一一对应。
 
 ## API 文档
 
