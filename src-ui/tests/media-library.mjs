@@ -3861,6 +3861,25 @@ try {
     } finally { stop() }
   })
 
+  await test('cross filter chips use individual value colors, including new values without files', async () => {
+    const { tab, tags, library } = setup({ conds: [31] })
+    tags.tags = [
+      chipTag(30, '类型', null, { facet_kind: 'category', color: '#6366f1' }),
+      chipTag(31, '剧情', 30, { color: '#16a34a' }),
+      chipTag(33, '喜剧', 30, { color: '#e11d48' }),
+      chipTag(34, '动作', 30),
+    ]
+    library.libraries[0].facet_ids = [30]
+    library.overviews = { 1: { total: 3, unsorted: 0, facets: { 30: { 31: 3 } } } }
+    const { default: component } = await server.ssrLoadModule('/src/components/library/LibraryCrossFilter.vue')
+    const app = createSSRApp(component, { library: library.libraries[0], view: tab.library }).use(getActivePinia()).use(ElementPlus)
+    const markup = await renderToString(app)
+    // 同一行里，已选取值和刚创建的空取值都用自己的颜色，未设色的才沿用维度色。
+    assert.match(markup, /<button[^>]*--fc:#16a34a[^>]*>\s*<span[^>]*>剧情</)
+    assert.match(markup, /<button[^>]*--fc:#e11d48[^>]*>\s*<span[^>]*>喜剧</)
+    assert.match(markup, /<button[^>]*--fc:#6366f1[^>]*>\s*<span[^>]*>动作</)
+  })
+
   await test('cross filter bar hides values that share no entry with picks in other facets', async () => {
     const { store, tab, library } = setup()
     useTagStore().tags = [...TAGS, chipTag(13, '陈凯歌', 10)].map(tag => ({ color: '#6366f1', ...tag }))

@@ -14,7 +14,6 @@
         class="refine-chips"
         :role="row.exclusive ? 'radiogroup' : 'group'"
         :aria-label="row.label"
-        :style="{ '--fc': row.color }"
       >
         <button
           v-for="chip in row.chips"
@@ -22,6 +21,7 @@
           type="button"
           class="refine-chip"
           :class="{ on: chip.on, empty: chip.total === 0, extra: !chip.isValue }"
+          :style="{ '--fc': chip.isValue && chip.tag.color ? chip.tag.color : row.color }"
           :role="row.exclusive && chip.isValue ? 'radio' : undefined"
           :aria-checked="row.exclusive && chip.isValue ? chip.on : undefined"
           :aria-pressed="row.exclusive && chip.isValue ? undefined : chip.on"
@@ -165,17 +165,14 @@ function toggle(tagId: number) {
   font-variant-numeric: tabular-nums;
 }
 
-/* 库里还没有文件的取值：虚线边、淡一些；只看整库计数，不受别的芯片选中与否影响 */
+/* 库里还没有文件的取值保留取值色，用虚线边和透明背景区分 */
 .refine-chip.empty {
   border-style: dashed;
   background: transparent;
-  color: var(--color-text-tertiary);
 }
 
-/* 只管未选中的空芯片：选中后悬停仍按选中态显示白字，不被这里的颜色盖掉 */
 .refine-chip.empty:not(.on):hover {
   background: color-mix(in srgb, var(--fc) 8%, transparent);
-  color: color-mix(in srgb, var(--fc) 72%, var(--color-text-primary));
 }
 
 .refine-chip.on {
