@@ -73,7 +73,9 @@ src-python/.venv/Scripts/python.exe scripts/build_optimization_results.py
 - `GET /api/folders/contents?path=&include_dirs=true` - 目录的直接子文件；资源管理器模式另带直接子目录，每个子目录带拼封面用的前四个图片/视频 `cover_files`（`id`、`path`、`size`、`modified_at`，前端按 `path` 对应 `thumbnail_ready` 事件）与自定义封面 `cover_path`
 - `GET /api/folders/info?path=` - 目录详情（资源管理器模式下详情栏显示目录时用）：直接子目录数 `dir_count`、已入库的直接子文件数 `file_count`、含子目录的文件数 `deep_file_count` 与总大小 `deep_size`（按 `idx_files_path` 的区间条件统计，不整表扫描；路径应取自目录卡片，与入库路径大小写一致）、目录的修改时间；目录不存在时 404
 - `POST /api/folders/cover` / `POST /api/folders/cover/clear` - 设置（返回规范化后的 `folder_path`、`cover_path`）或清除目录的自定义封面；`cover_path` 可以是任意存在的本地图片或视频，也可以是封面上传接口返回的 covers/ 路径；换下来的封面若是上传图、且已没有文件、标签、目录或截图在用，随之删除
-- `GET /api/files/{id}/media-info` - 获取视频/音频的时长、分辨率、比特率（首次访问惰性探测并落库缓存，`?refresh=true` 强制重探）
+- `GET /api/files/{id}/preview` - 返回原文件，支持按字节范围读取（`Range`）。发送前归还数据库连接。Windows 下播放器断开请求后，后端停止读取该请求的剩余数据并关闭文件。
+- `GET /api/files/{id}/transcode` - 流式返回转封装或转码后的分片 MP4，不支持按字节范围读取。发送前归还数据库连接。
+- `GET /api/files/{id}/media-info` - 获取视频或音频的时长、分辨率和比特率。首次访问时探测并缓存结果，`?refresh=true` 强制重新探测。读取媒体文件期间不占用数据库连接。
 - `PUT /api/files/{id}/tags` - 更新文件标签。浏览维度本身不能加给文件，新加维度返回 400；文件原来就挂着的维度关联（历史数据）在 `replace` 模式下照常保留或移除。新加的是不可交叉维度的取值时，替换文件在该维度下原有的取值（只按新加的取值算：请求里原样带着文件已有的多个取值不报错也不删除；一次新加同一不可交叉维度的两个取值返回 400）；响应带文件现在的全部标签 `tag_ids` 与被替换掉的 `removed_tag_ids`
 - `PUT /api/files/{id}/media-meta` - 修改文件的片名、年份、封面（省略的字段不动，传 `null` 清空；封面必须是存在的本地文件，年份限 1800–2200），返回带媒体信息的文件摘要（另带 `cover_mode`）；`cover_mode: "thumbnail"` 固定用视频自身的截图作封面并清掉手动封面，只允许视频（其他类型返回 400），与非空 `cover_path` 同时给返回 400；给出 `cover_path`（含 `null`，即恢复默认）时一并取消截图模式；换下来的封面若是上传进 covers/ 或 stills/ 的图、且已没有文件、标签、目录或截图在用，随之删除
 - `GET /api/files/{id}/stills` / `POST /api/files/{id}/stills` - 列出文件的照片（按顺序）/ 上传一张照片：请求体是图片原始字节（规则同封面上传，最大 20 MB），存进数据目录的 `stills/`，新登记返回 201，同一张图重复上传返回 200 和已登记的那条；空请求体 400、超限 413、不是支持的图片 415、文件不存在 404

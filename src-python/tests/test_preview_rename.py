@@ -1,5 +1,6 @@
 """Windows 下视频预览、外部占用与重命名的并发回归。"""
 
+import asyncio
 import os
 from pathlib import Path
 
@@ -38,7 +39,7 @@ async def test_rename_during_live_preview(repo: Repo, tmp_path: Path, byte_range
             renamed = True
 
     with open_media(image) as cover:
-        await preview({"type": "http", "method": "GET", "headers": headers}, None, send)
+        await preview({"type": "http", "method": "GET", "headers": headers}, asyncio.Event().wait, send)
         assert cover.read() == b"cover"
     assert renamed and not video.exists() and not image.exists()
     assert (tmp_path / "新名.jpg").read_bytes() == b"cover"

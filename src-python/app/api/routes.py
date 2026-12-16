@@ -150,6 +150,7 @@ def _parse_roots(value: str) -> list[str]:
 # ========== 依赖注入 ==========
 
 def get_db():
+    """为路由提供会话，在开始发送响应前归还连接。"""
     db = get_session()
     try:
         yield db
@@ -157,7 +158,8 @@ def get_db():
         db.close()
 
 
-def get_repo(db: Session = Depends(get_db)) -> Repo:
+def get_repo(db: Session = Depends(get_db, scope="function")) -> Repo:
+    """限路由函数内使用，避免暂停播放或多次拖动进度条时每个流都占用连接。"""
     return Repo(db)
 
 
@@ -567,7 +569,8 @@ def update_media_meta(
 
 
 @router.get("/files/{file_id}/media-info", response_model=MediaInfoDTO)
-async def get_file_media_info(
+@threaded
+def get_file_media_info(
     file_id: int,
     refresh: bool = False,
     repo: Repo = Depends(get_repo),
@@ -588,12 +591,9 @@ async def get_file_media_info(
     Raises:
         HTTPException: 文件记录不存在（404）。
     """
-    from starlette.concurrency import run_in_threadpool
     from app.utils.media_info import extract_media_info, is_media_file
 
-    # 数据库读写都可能等写锁（busy_timeout 30 秒），一律放进线程池，
-    # 不能在事件循环线程里同步执行，否则整个后端（含 WebSocket）会一起停摆
-    file_row = await run_in_threadpool(repo.get_file_by_id, file_id)
+    file_row = repo.get_file_by_id(file_id)
     if not file_row:
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -608,25 +608,21 @@ async def get_file_media_info(
         )
 
     file_path = Path(file_row.path)
+    # 结束只读事务，慢盘访问和 PyAV 探测期间不占用连接。写回时会自动开启新事务。
+    repo.session.rollback()
     # 非媒体文件或文件已不在磁盘上：直接返回空结果，不落库（避免掩盖后续文件恢复）
-    if not is_media_file(file_path) or not await run_in_threadpool(file_path.exists):
+    if not is_media_file(file_path) or not file_path.exists():
         return MediaInfoDTO(file_id=file_id)
 
-    # PyAV 解封装是阻塞 IO/CPU 操作，放线程池避免卡住事件循环
-    info = await run_in_threadpool(extract_media_info, file_path)
-
-    def save() -> None:
-        """写回探测结果并提交。"""
-        repo.update_media_info(
-            file_id,
-            duration=info.duration,
-            width=info.width,
-            height=info.height,
-            bitrate=info.bitrate,
-        )
-        repo.session.commit()
-
-    await run_in_threadpool(save)
+    info = extract_media_info(file_path)
+    repo.update_media_info(
+        file_id,
+        duration=info.duration,
+        width=info.width,
+        height=info.height,
+        bitrate=info.bitrate,
+    )
+    repo.session.commit()
 
     return MediaInfoDTO(
         file_id=file_id,

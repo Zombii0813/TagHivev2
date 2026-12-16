@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "taghive"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "dirs 5.0.1",
  "log",

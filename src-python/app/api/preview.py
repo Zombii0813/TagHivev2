@@ -29,7 +29,19 @@ class PreviewResponse(FileResponse):
             if not stat.S_ISREG(self.stat_result.st_mode):
                 return await Response(status_code=404)(scope, receive, send)
             self.set_stat_headers(self.stat_result)
-            await super().__call__(scope, receive, send)
+            # Uvicorn 在客户端断开后可能静默丢弃发送的数据。主动监听断开事件，
+            # 避免拖动进度条时旧的 Range 请求继续读到文件末尾。
+            async with anyio.create_task_group() as tasks:
+                async def watch_disconnect():
+                    """播放器取消请求时停止传输，让外层上下文关闭文件。"""
+                    while True:
+                        if (await receive())["type"] == "http.disconnect":
+                            tasks.cancel_scope.cancel()
+                            return
+
+                tasks.start_soon(watch_disconnect)
+                await super().__call__(scope, receive, send)
+                tasks.cancel_scope.cancel()
 
     async def _handle_simple(self, send, send_header_only, send_pathsend):
         """发送整文件，避免服务器用路径重新打开一个不共享删除的句柄。"""
