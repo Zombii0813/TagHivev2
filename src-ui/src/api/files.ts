@@ -118,8 +118,11 @@ export const fileApi = {
   },
 
   // 重命名文件
-  async rename(id: number, newName: string): Promise<FileSummary> {
-    return apiClient.put<FileSummary>(`/api/files/${id}/rename`, { new_name: newName })
+  async rename(id: number, newName: string, options: { withCover?: boolean } = {}): Promise<FileSummary> {
+    return apiClient.put<FileSummary>(`/api/files/${id}/rename`, {
+      new_name: newName,
+      with_cover: options.withCover || undefined,
+    })
   },
 
   // 移动文件（支持跨工作区）

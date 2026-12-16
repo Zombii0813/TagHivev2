@@ -759,40 +759,40 @@ def _name_extension(name: str) -> str:
     return name[dot + 1:].lower() if 0 < dot < len(name) - 1 else ""
 
 
-def _companion_cover_images(video_path: Path) -> list[Path]:
-    """以磁盘为准，找出视频同目录下与它同主文件名的封面图片。
-
-    只看视频所在目录本身，不递归、不进入子目录。同目录里若还有别的视频
-    与它同主文件名（例如 movie.mp4 与 movie.mkv 共用 movie.jpg），
-    这些图片仍是别人的封面，返回空列表；同名的字幕、.nfo 等伴随文件不影响。
-    应在视频移出原位之后调用。
+def _companion_cover_images(source: Path, *, deleting: bool) -> list[Path]:
+    """以磁盘为准，找出同目录下同主文件名的图片，排除源文件自身。
 
     Args:
-        video_path: 视频文件路径（可能已不在磁盘上）
+        source: 源文件路径，删除时视频已移出原位。
+        deleting: 删除时保留其他同名视频共用的图片，读目录失败时跳过；
+            重命名时必须能完整列出同名图片。
 
     Returns:
-        要连带删除的图片路径，按文件名排序；没有或需保留时为空列表
+        按文件名排序的同名图片路径。
     """
-    stem = _name_stem_key(video_path.name)
-    video_key = _ascii_lower(video_path.name)
+    stem = _name_stem_key(source.name)
     images: list[Path] = []
     try:
-        entries = list(os.scandir(video_path.parent))
+        entries = list(os.scandir(source.parent))
     except OSError:
-        return []
+        if deleting:
+            return []
+        raise
     for entry in entries:
+        if _name_stem_key(entry.name) != stem or Path(entry.path) == source:
+            continue
         try:
             # is_file() 会跟随符号链接判断目标类型；目录（含指向目录的链接、联接）一律跳过
             if not entry.is_file():
                 continue
         except OSError:
-            continue
-        if _name_stem_key(entry.name) != stem or _ascii_lower(entry.name) == video_key:
-            continue
+            if deleting:
+                continue
+            raise
         extension = _name_extension(entry.name)
         if extension in IMAGE_EXTENSIONS:
             images.append(Path(entry.path))
-        elif extension in VIDEO_EXTENSIONS:
+        elif deleting and extension in VIDEO_EXTENSIONS:
             # 还有别的同名视频：图片仍是它的封面，保留
             return []
     return sorted(images, key=lambda path: path.name)
@@ -836,7 +836,7 @@ def delete_file(
     removed_ids: list[int] = [file_id]
     result = FileDeleteResultDTO()
     if with_cover and is_video:
-        images = _companion_cover_images(file_path)
+        images = _companion_cover_images(file_path, deleting=True)
         indexed: dict[str, int] = {}
         if images and parent_dir is not None:
             from sqlalchemy import func
@@ -889,8 +889,37 @@ def _rename_with_retry(source: Path, target: Path) -> None:
     source.rename(target)
 
 
+def _rename_plan(source: Path, target: Path, with_cover: bool) -> list[tuple[Path, Path]]:
+    """在改动磁盘前检查整组目标，防止改名覆盖其他文件。
+
+    Args:
+        source: 原文件路径。
+        target: 校验过文件名的目标路径。
+        with_cover: 是否同步改名同目录同名图片。
+
+    Returns:
+        以主文件开头的原路径、目标路径对。
+    """
+    plan = [(source, target)]
+    if with_cover and source.stem != target.stem:
+        for image in _companion_cover_images(source, deleting=False):
+            dest = image.with_name(target.stem + image.suffix)
+            if dest.name != image.name:
+                plan.append((image, dest))
+
+    targets: set[Path] = set()
+    for old, new in plan:
+        if new in targets or (os.path.lexists(new) and not (
+            os.name == "nt" and old == new and old.samefile(new)
+        )):
+            raise HTTPException(status_code=400, detail=f"目标文件已存在或重名：{new.name}")
+        targets.add(new)
+    return plan
+
+
 @router.put("/files/{file_id}/rename", response_model=FileSummaryDTO)
 @threaded
+@serialized_filesystem
 def rename_file(
     file_id: int,
     payload: FileRenameRequestDTO,
@@ -909,28 +938,29 @@ def rename_file(
     old_path = Path(file.path)
     new_path = old_path.parent / new_name
 
-    if new_path.exists() and not (os.name == "nt" and old_path.name.casefold() == new_name.casefold() and old_path.samefile(new_path)):
-        raise HTTPException(status_code=400, detail=f"File already exists: {new_name}")
-
     with filesystem_transaction(repo) as changes:
         try:
-            _rename_with_retry(old_path, new_path)
+            plan = _rename_plan(old_path, new_path, payload.with_cover)
+            for source, target in plan:
+                _rename_with_retry(source, target)
+                # 只补偿已完成的改名，不能误删其他进程刚创建的同名文件。
+                changes.append((source, target))
+                row = file if source == old_path else repo.get_file_by_path(source.as_posix())
+                if row is not None:
+                    repo.upsert_file(build_file_meta(target), existing_id=row.id)
+            if payload.with_cover:
+                repo.rename_cover_paths(plan)
         except OSError as exc:
             if getattr(exc, "winerror", None) == 32:
                 raise HTTPException(status_code=409, detail="文件仍被占用，关闭播放或预览后重试") from exc
             raise HTTPException(status_code=500, detail=f"Failed to rename file: {exc}") from exc
-        # 只有已完成的改名才需要补偿，避免失败时误删其他进程刚创建的同名文件。
-        changes.append((old_path, new_path))
-
-        meta = build_file_meta(new_path)
-        file_row = repo.upsert_file(meta, existing_id=file.id)
 
     # 重命名仅改变文件名，不影响目录结构本身，但 folder_tree 节点文件计数无变化；
     # 仍然失效，避免 file_count 缓存与实际不一致（旧文件名/新文件名属同一目录）
     from ..core.query_cache import get_query_cache
     get_query_cache().invalidate_pattern("folder:tree:")
 
-    return _to_file_summary(file_row)
+    return _to_media_summaries([file], repo)[0] if payload.with_cover else _to_file_summary(file)
 
 
 def move_files_to_dir(

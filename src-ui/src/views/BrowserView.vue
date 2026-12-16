@@ -536,6 +536,7 @@
         @keyup.enter="confirmRename"
       />
       <p v-if="renameError" role="alert">{{ renameError }}</p>
+      <p v-if="renameWithCover">同目录下的同名图片会一起改名，保留各自的扩展名。</p>
       <template #footer>
         <el-button :disabled="renameSubmitting" @click="showRenameDialog = false">取消</el-button>
         <el-button type="primary" :loading="renameSubmitting" :disabled="!!renameError" @click="confirmRename">确定</el-button>
@@ -931,6 +932,7 @@ const showRenameDialog = ref(false)
 const renameNewName = ref('')
 const renameSubmitting = ref(false)
 const renameTarget = ref<FileSummary | null>(null)
+const renameWithCover = ref(false)
 const renameInput = ref<{ input?: HTMLInputElement } | null>(null)
 const renameError = computed(() => fileNameError(renameNewName.value))
 
@@ -2970,6 +2972,7 @@ function openRenameDialog() {
   const file = contextMenuTargetFile.value
   if (!file) return
   renameTarget.value = { ...file }
+  renameWithCover.value = inLibraryView.value
   renameNewName.value = file.name
   showRenameDialog.value = true
 }
@@ -2997,7 +3000,7 @@ async function confirmRename() {
       fileStore.renamingFileId = file.id
       await nextTick()
     }
-    await fileApi.rename(file.id, name)
+    await fileApi.rename(file.id, name, { withCover: renameWithCover.value })
     showRenameDialog.value = false
     ElMessage.success('重命名成功')
     await refreshFileList()

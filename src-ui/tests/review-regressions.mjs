@@ -1037,7 +1037,8 @@ try {
       assert.equal(state.showRenameDialog.value, true)
       assert.equal(detail.state.previewVideoId.value, 1)
       state.renameNewName.value = 'b.mp4'
-      fileApi.rename = async (id, name) => {
+      fileApi.rename = async (id, name, options) => {
+        assert.equal(options.withCover, false)
         events.push([id, name, detail.state.previewVideoId.value])
         throw { response: { data: { detail: '文件仍被占用' } } }
       }
@@ -1051,6 +1052,13 @@ try {
       assert.deepEqual(events, ['pause', 'remove:src', 'load', [1, null], 'refresh'])
       assert.equal(state.showRenameDialog.value, false)
       assert.equal(detail.state.previewVideoId.value, 1)
+      store.activeTab.browseMode = 'library'
+      state.openRenameDialog()
+      state.renameNewName.value = 'c.mp4'
+      let sent
+      fileApi.rename = async (...args) => { sent = args }
+      await state.confirmRename()
+      assert.deepEqual(sent, [1, 'c.mp4', { withCover: true }])
     } finally {
       fileApi.rename = previous.rename; ElMessage.error = previous.error
       detail.stop(); view.stop(); await browser.restore()

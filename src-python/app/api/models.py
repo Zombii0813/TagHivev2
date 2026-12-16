@@ -335,6 +335,7 @@ class FileDeleteResultDTO(BaseModel):
 class FileRenameRequestDTO(BaseModel):
     """重命名文件请求 DTO"""
     new_name: str  # 仅文件名，不含路径
+    with_cover: bool = False  # 媒体库视角下同步改名同目录的同名图片
 
 
 class FileMoveRequestDTO(BaseModel):

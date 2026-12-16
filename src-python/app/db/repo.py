@@ -3457,6 +3457,17 @@ class Repo:
         self.clear_search_cache()
         return meta
 
+    def rename_cover_paths(self, changes: Iterable[tuple[Path, Path]]) -> None:
+        """在改名事务中同步指向这些文件的手动封面。
+
+        Args:
+            changes: 已成功改名的原路径、目标路径对。
+        """
+        paths = {old.as_posix(): new.as_posix() for old, new in changes}
+        for model in (MediaMeta, Tag, FolderCover):
+            for row in self.session.scalars(select(model).where(model.cover_path.in_(paths.keys()))):
+                row.cover_path = paths[row.cover_path]
+
     def resolve_media_covers(
         self, files: Iterable[File], meta_map: Mapping[int, MediaMeta]
     ) -> dict[int, str]:

@@ -286,6 +286,81 @@ def test_unreachable_root_keeps_index_and_tags(tmp_db, tmp_path: Path):
         session.close()
 
 
+@pytest.mark.parametrize("ext", ["mp4", "mp3", "webp"])
+async def test_library_rename_with_images(repo: Repo, tmp_path: Path, ext: str):
+    """媒体库改名同步多张同名图片，保留索引、标签与手动封面引用。"""
+    from app.api import routes
+    from app.api.models import FileRenameRequestDTO
+
+    source = _index(repo, _make_file(tmp_path, f"movie.1.{ext}"))
+    image = _index(repo, _make_file(tmp_path, "Movie.1.JPG"))
+    tag = _tag(repo, "收藏", None)
+    repo.attach_tags(image, [tag])
+    tag.cover_path = image.path
+    repo.set_folder_cover(tmp_path.as_posix(), image.path)
+    repo.set_media_meta(source.id, {"cover_path": image.path})
+    source_id, image_id, tag_id = source.id, image.id, tag.id
+    unindexed = _make_file(tmp_path, "movie.1.png")
+    keep = [_make_file(tmp_path, name) for name in ("movie.1.srt", "movie.1.a.jpg", "sub/movie.1.jpg", "poster.png")]
+    repo.session.commit()
+
+    payload = FileRenameRequestDTO(new_name=f"新片.2.{ext}", with_cover=True)
+    result = await routes.rename_file(source_id, payload, repo=repo)
+    expected = (tmp_path / "新片.2.JPG").as_posix()
+    assert result.name == payload.new_name and result.id == source_id
+    assert result.cover_custom and result.cover_path == expected
+    assert Path(expected).exists() and not (tmp_path / "Movie.1.JPG").exists()
+    assert not unindexed.exists() and (tmp_path / "新片.2.png").exists()
+    assert all(path.exists() for path in keep)
+    repo.session.expire_all()
+    updated = repo.get_file_by_id(image_id)
+    assert updated.path == expected and [t.id for t in updated.tags] == [tag_id]
+    assert tag.cover_path == expected
+    assert repo.get_folder_covers([tmp_path.as_posix()])[tmp_path.as_posix()] == expected
+
+
+@pytest.mark.parametrize("failure", ["collision", "locked", "workspace"])
+async def test_rename_preserves_images(repo: Repo, tmp_path: Path, monkeypatch, failure: str):
+    """目标冲突或中途占用时不留下部分改名，工作区只改主文件。"""
+    from app.api import routes
+    from app.api.models import FileRenameRequestDTO
+
+    video = _index(repo, _make_file(tmp_path, "a.mp4"))
+    image = _index(repo, _make_file(tmp_path, "a.jpg"))
+    second = _make_file(tmp_path, "a.png")
+    repo.session.commit()
+    payload = FileRenameRequestDTO(new_name="b.mp4")
+    if failure == "workspace":
+        await routes.rename_file(video.id, payload, repo=repo)
+        assert (tmp_path / "b.mp4").exists()
+    else:
+        payload.with_cover = True
+        if failure == "collision":
+            occupied = _make_file(tmp_path, "b.png", b"other")
+        else:
+            rename = routes._rename_with_retry
+
+            def fail_last(source: Path, target: Path) -> None:
+                """模拟前两个文件已经改名，最后一张图片被占用。"""
+                if source == second:
+                    assert (tmp_path / "b.jpg").exists()
+                    error = OSError("busy")
+                    error.winerror = 32
+                    raise error
+                rename(source, target)
+
+            monkeypatch.setattr(routes, "_rename_with_retry", fail_last)
+        with pytest.raises(HTTPException) as error:
+            await routes.rename_file(video.id, payload, repo=repo)
+        assert error.value.status_code == (400 if failure == "collision" else 409)
+        if failure == "collision":
+            assert occupied.read_bytes() == b"other"
+        assert (tmp_path / "a.mp4").exists() and not (tmp_path / "b.mp4").exists()
+        assert video.name == "a.mp4"
+    assert second.exists() and (tmp_path / "a.jpg").exists() and not (tmp_path / "b.jpg").exists()
+    assert image.name == "a.jpg"
+
+
 @pytest.mark.skipif(not WINDOWS, reason="需要 Windows 文件共享锁")
 @pytest.mark.parametrize("release", [True, False])
 async def test_rename_while_preview_is_closing(repo: Repo, tmp_path: Path, monkeypatch, release: bool):
