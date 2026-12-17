@@ -5646,6 +5646,33 @@ try {
     }
   })
 
+  await test('UI-08-12: the wall keeps new values and values whose last file was untagged', async () => {
+    const { tags, library, tab } = setup({ facetId: 30 })
+    const wall = reactive({
+      library_id: 1, facet_id: 30, total: 1,
+      values: [{ tag_id: 31, count: 1, cover_file_ids: [7] }],
+    })
+    const { state, stop } = await setupActions('/src/components/library/LibraryValueWall.vue', {
+      library: library.libraries[0], facet: tags.tagMap.get(30), wall,
+    })
+    try {
+      const cards = () => state.rows.value.flatMap(row => row.entries.map(entry =>
+        [entry.tag.name, entry.count, entry.coverFiles.map(file => file.id)]))
+      // 新建取值时墙的缓存还没更新。只列直接取值，不列「剧情」下的历史标签「文艺片」。
+      tags.tags.push(chipTag(33, '动作', 30))
+      assert.deepEqual(cards(), [['剧情', 1, [7]], ['动作', 0, []]])
+      assert.equal(state.totalText.value, '2 种类型')
+      // 整个维度都没有文件了，取值仍可查找和打开，旧拼图也随计数清空。
+      wall.values = []
+      assert.deepEqual(cards(), [['动作', 0, []], ['剧情', 0, []]])
+      state.keyword.value = '剧情'
+      assert.deepEqual(cards(), [['剧情', 0, []]])
+      state.openValue(31)
+      await flush()
+      assert.equal(tab.library.valueId, 31)
+    } finally { stop() }
+  })
+
   await test('value cards: 3:4 covers that wait for thumbnails and fill each cell around the picture center', async () => {
     const { wallCoverFiles } = await server.ssrLoadModule('/src/utils/libraryDisplay.ts')
     const files = [{ id: 7, path: 'W/a.jpg', size: 10, modified_at: 1 }]

@@ -1,5 +1,5 @@
 <template>
-  <!-- 取值墙：一个维度下有内容的全部取值。人物是六边形头像，分类是封面拼图 -->
+  <!-- 取值墙：一个维度下的全部取值。人物是六边形头像，分类是封面拼图 -->
   <div ref="rootRef" class="library-value-wall" :class="kind" :style="{ '--fc': color }">
     <div class="wall-tools">
       <label class="wall-search">
@@ -34,7 +34,7 @@
       <span>正在加载…</span>
     </div>
     <div v-else-if="!entries.length" class="wall-status">
-      <p>这个维度下还没有内容。选中{{ wording.noun }}后，在右侧详情里添加。</p>
+      <p>还没有取值。在左侧标签树中右键点击维度，选择“新建取值”。</p>
     </div>
     <div v-else-if="!visible.length" class="wall-status">
       <p>没有名字里带“{{ keyword.trim() }}”的{{ facet.name }}。</p>
@@ -86,7 +86,7 @@ import { RecycleScroller } from 'vue-virtual-scroller'
 import { Close, Loading, Search } from '@element-plus/icons-vue'
 import type { FacetWall, MediaLibrary, Tag, ThumbnailSource } from '../../types'
 import { useFileStore } from '../../stores/files'
-import { useTagStore } from '../../stores/tags'
+import { useLibraryStore } from '../../stores/library'
 import { libraryWording, wallCoverFiles } from '../../utils/libraryDisplay'
 import CoverMosaic from './CoverMosaic.vue'
 import FacetAvatar from './FacetAvatar.vue'
@@ -116,7 +116,7 @@ const props = defineProps<{
 }>()
 
 const fileStore = useFileStore()
-const tagStore = useTagStore()
+const libraryStore = useLibraryStore()
 
 const SORT_KEY = 'taghive:library-wall-sort'
 const SORT_OPTIONS: { value: SortMode; label: string }[] = [
@@ -176,15 +176,13 @@ function handleSearchEsc(event: KeyboardEvent) {
 }
 
 const entries = computed<WallEntry[]>(() => {
-  const tagMap = tagStore.tagMap
-  const list: WallEntry[] = []
-  for (const value of props.wall?.values ?? []) {
-    const tag = tagMap.get(value.tag_id)
-    // 墙是缓存，可能比标签树旧：标签已经删了、或已不在这个维度下的跳过
-    if (!tag || tag.parent_id !== props.facet.id) continue
-    list.push({ tag, count: value.count, coverFiles: wallCoverFiles(value) })
-  }
-  return list
+  if (!props.wall) return []
+  // 接口只返回本库中有文件的取值。名单以当前标签树为准，缓存只提供数量和拼图。
+  const byId = new Map(props.wall.values.map(value => [value.tag_id, value]))
+  return libraryStore.valuesOf(props.facet.id).map(tag => {
+    const value = byId.get(tag.id)
+    return { tag, count: value?.count ?? 0, coverFiles: value ? wallCoverFiles(value) : [] }
+  })
 })
 
 // 中文按拼音、数字按数值排，「第 2 季」排在「第 10 季」前面
