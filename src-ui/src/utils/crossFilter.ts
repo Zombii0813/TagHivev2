@@ -1,10 +1,10 @@
 // 媒体库交叉筛选条（UI-08-14）的行与芯片：纯函数，不依赖任何 store，便于单独测试。
 //
 // 库的每个维度都出一行；一个芯片都列不出来时只有维度名，右侧空着，不写占位说明。
-// 取值联动（标准分面语义）：一行只被「别的条件」收窄，即取值页所在的取值与附加条件里
-// 不属于这个维度的那些（别的维度的取值、普通标签）。没有别的条件时列出维度的全部取值
-// （含库里还没有文件的）；有别的条件时只列与它们共同标记过文件的取值，本行已选的始终保留。
-// 这个维度自己的已选条件不收窄本行，所以同一行里还能换一个取值。搜索词与类型筛选不参与。
+// 取值联动：取值页所在的取值是这一页的范围，收窄每一行，包括它自己所在的维度（「合作…」「兼属…」那一行）；
+// 附加条件按标准分面语义，只收窄别的维度，不收窄自己所在的那一行，所以同一行里还能换一个取值。
+// 没有要看的条件时列出维度的全部取值（含库里还没有文件的）；有条件时只列与它们共同标记过文件的取值，
+// 本行已选的始终保留。搜索词与类型筛选不参与。
 // 芯片上的数字与相对先后仍按整库计数，不随条件变化。
 // 不可交叉的维度（一个文件只有一个取值）那一行是单选：点另一个取值替换本行已选的条件
 // （见 toggleCrossFilterCond）；它的取值页上同一维度不可能「兼属」别的取值，这一行不列取值，
@@ -58,7 +58,7 @@ export interface CrossFilterInput {
   /** 整库计数（不带任何条件）；还没取到时为空，取值按名字排 */
   overview?: Pick<LibrarySummary, 'facets'> | null
   /**
-   * 各维度在「别的条件」下仍有文件的取值（见 buildCrossFilterScopes）；
+   * 各维度在收窄条件下仍有文件的取值（见 buildCrossFilterScopes）；
    * 还没取到、或其中没有某个维度的键时，那一行照旧全列
    */
   matches?: Pick<LibraryFacetCounts, 'facets'> | null
@@ -88,22 +88,24 @@ export function sortFacetValues(
 }
 
 /**
- * 一行要看的「别的条件」：取值页所在的取值与附加条件里不属于这个维度的那些。
+ * 收窄一行的条件：取值页所在的取值，加上附加条件里不属于这个维度的那些。
  *
- * 普通标签没有归属，对每个维度都算别的条件；取值下面的历史深层标签算所属维度自己的。
+ * 取值页所在的取值对每个维度都算，包括它自己的维度：那一行只列与它共同标记过文件的取值。
+ * 普通标签没有归属，对每个维度都算；取值下面的历史深层标签算所属维度自己的。
  *
  * @param view 标签页在库里的位置
  * @param places 标签 id → 它在这个库里属于哪个维度
  * @param facetId 这一行的维度 id
  * @returns 条件的标签 id，去重、按 id 升序（先后不同的同一组条件得到同一个结果）
  */
-export function crossFilterOthers(
+export function crossFilterNarrowing(
   view: Pick<LibraryView, 'valueId' | 'conds'>,
   places: ReadonlyMap<number, { facetId: number }>,
   facetId: number,
 ): number[] {
-  const picked = [...new Set([view.valueId, ...view.conds].filter((id): id is number => id !== null))]
-  return picked.filter(id => places.get(id)?.facetId !== facetId).sort((a, b) => a - b)
+  const picked = new Set(view.conds.filter(id => places.get(id)?.facetId !== facetId))
+  if (view.valueId !== null) picked.add(view.valueId)
+  return [...picked].sort((a, b) => a - b)
 }
 
 /** 一组要一起统计的维度：它们的取值都按同一组条件收窄 */
@@ -115,7 +117,7 @@ export interface CrossFilterScope {
 /**
  * 哪些维度要按哪组条件收窄。
  *
- * 条件相同的维度并成一组，按维度条顺序；没有别的条件的维度照旧全列，不在其中；
+ * 条件相同的维度并成一组，按维度条顺序；没有条件要看的维度照旧全列，不在其中；
  * 不可交叉维度的取值页上那一行不列取值，也不在其中。
  *
  * @param input 维度、位置索引与标签页在库里的位置
@@ -129,7 +131,7 @@ export function buildCrossFilterScopes(
   for (const facet of facets) {
     // 不可交叉维度的取值页：这一行不列取值，不用算
     if (view.valueId !== null && facet.id === view.facetId && facet.facet_multi === false) continue
-    const conds = crossFilterOthers(view, places, facet.id)
+    const conds = crossFilterNarrowing(view, places, facet.id)
     if (!conds.length) continue
     const key = conds.join(',')
     const scope = byKey.get(key)
@@ -145,13 +147,13 @@ export function buildCrossFilterScopes(
  * - 每个维度一行，按维度条顺序；在取值页上，所在的维度排到最后并换个说法
  *   （人物是「合作…」，分类是「兼属…」；不可交叉的维度谈不上兼属，仍用维度名），
  *   这一行不列当前取值本身（就是这一页）。
- * - 行里先列维度的直接取值（见 sortFacetValues）：没有别的条件（见 crossFilterOthers）时全列；
- *   有别的条件时只列 matches 里这个维度下仍有文件的取值，已选的不论命中与否都留在原位，
+ * - 行里先列维度的直接取值（见 sortFacetValues）：没有条件要看（见 crossFilterNarrowing）时全列；
+ *   有条件时只列 matches 里这个维度下仍有文件的取值，已选的不论命中与否都留在原位，
  *   只是选中态；matches 还没取到（没有这个维度的键）时照旧全列。数字始终是整库计数。
  *   条件里属于这个维度、但不是它直接取值的历史深层标签，作为选中芯片排在后面，
  *   保证选中的条件永远看得见。
  * - 库的每个维度都出一行，行的有无只取决于库的维度列表；一个芯片都列不出来时
- *   （还没有取值、除这一页外没有别的取值、取值都被别的条件收窄掉）右侧空着，不写占位说明。
+ *   （还没有取值、除这一页外没有别的取值、取值都被条件收窄掉）右侧空着，不写占位说明。
  * - 取值页所在的维度不可交叉时，同一维度不可能「兼属」别的取值，这一行不列取值，
  *   只列条件里属于它的标签（历史深层标签、切换前留下的同维度取值，保证选中的条件看得见）；
  *   一个都没有时右侧空着。
@@ -174,8 +176,8 @@ export function buildCrossFilterRows(input: CrossFilterInput): CrossFilterRow[] 
     // 不可交叉维度的取值页：一个文件在这个维度下只有当前这一个取值，不列别的
     const ownExclusive = facet === own && exclusive
     const all = ownExclusive ? [] : valuesOf(facet.id).filter(value => facet !== own || value.id !== view.valueId)
-    // 只被别的维度（与普通标签）上的条件收窄；结果还没取到（没有这个维度的键）时照旧全列
-    const hits = crossFilterOthers(view, places, facet.id).length ? matches?.facets[facet.id] : undefined
+    // 按这一页的取值与别的维度（和普通标签）上的条件收窄；结果还没取到（没有这个维度的键）时照旧全列
+    const hits = crossFilterNarrowing(view, places, facet.id).length ? matches?.facets[facet.id] : undefined
     const values = sortFacetValues(
       hits ? all.filter(value => selected.has(value.id) || (hits[value.id] ?? 0) > 0) : all,
       counts

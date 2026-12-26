@@ -42,7 +42,7 @@ try {
     describeLibraryDeletion, isOutsideFileWorkspace, libraryWording, outermostRoots, quoteNames, rootState,
   } = await server.ssrLoadModule('/src/utils/libraryDisplay.ts')
   const {
-    buildCrossFilterRows, buildCrossFilterScopes, crossFilterOthers, describeCrossFilterChip,
+    buildCrossFilterRows, buildCrossFilterScopes, crossFilterNarrowing, describeCrossFilterChip,
     sortFacetValues, toggleCrossFilterCond,
   } = await server.ssrLoadModule('/src/utils/crossFilter.ts')
   const { resetThumbnailMemory } = await server.ssrLoadModule('/src/composables/useThumbnail.ts')
@@ -978,6 +978,29 @@ try {
       state.menuTabId.value = tab.id
       assert.equal(state.canCloseMenuTab.value, false)
 
+      // 重命名：只改被右键的那个标签页，不动媒体库；原样保存不算改名，留空恢复按位置显示
+      const markupOf = async () => (await render()).match(/class="tab-name"[^>]*>([^<]*)</)[1]
+      const auto = await markupOf()
+      await state.renameMenuTab()
+      assert.equal(state.renamingTabId.value, tab.id); assert.equal(state.renameText.value, auto)
+      state.commitRename()
+      assert.equal(tab.customTitle, ''); assert.equal(state.renamingTabId.value, '')
+      const key = (name, isComposing = false) => ({ key: name, isComposing, preventDefault() {} })
+      await state.renameMenuTab(); state.renameText.value = '周末看'
+      await state.handleRenameKey(key('Enter', true))
+      assert.equal(state.renamingTabId.value, tab.id)
+      await state.handleRenameKey(key('Enter'))
+      assert.equal(state.renamingTabId.value, ''); assert.equal(await markupOf(), '周末看')
+      assert.equal(useLibraryStore().libraries[0].name, '电影')
+      // 提示仍是实际位置
+      assert.ok(state.tabTooltip(tab).startsWith(`媒体库 · ${auto}`))
+      // Esc 放弃，随后的失焦不会再保存
+      await state.renameMenuTab(); state.renameText.value = '不要了'
+      await state.handleRenameKey(key('Escape')); state.commitRename()
+      assert.equal(tab.customTitle, '周末看')
+      await state.renameMenuTab(); state.renameText.value = ' '; state.commitRename()
+      assert.equal(await markupOf(), auto)
+
       // 固定页要另开标签页却满了：store 只计数，标签栏给出提示；带 grouping，与别处的同文案提示合并
       messages.length = 0
       store.tabLimitHits++; await nextTick()
@@ -993,6 +1016,7 @@ try {
     // 注册表按整行匹配这个锚点（CTX-05）
     assert.match(source, /^\s*:virtual-ref="tabMenuTrigger"\s*$/m)
     assert.match(menu, /\{\{ menuTab\?\.pinned \? '取消固定' : '固定' \}\}/)
+    assert.match(menu, /<span>重命名<\/span>/)
     assert.match(menu, /<span>关闭<\/span>/)
     assert.match(menu, /:class="\{ disabled: !canCloseMenuTab \}"/)
     // 右键只开菜单、不切换标签页；固定的不渲染关闭按钮
@@ -3678,12 +3702,17 @@ try {
     // 历史深层标签算所属维度自己的条件：不收窄本行（自己排在行末），收窄别的行
     next = narrowed({ conds: [32] }, { 30: {}, 10: { 12: 1 } })
     assert.deepEqual(chipRows(next).slice(0, 2), [['facet:30', '类型', [33, 31, 34, 32]], ['facet:10', '导演', [12]]])
-    // 取值页：这一页的取值算已选，收窄别的维度；「合作导演」一行不被它收窄，只被别的维度的条件收窄
+    // 取值页：这一页的取值收窄每一行，「合作导演」也只列与它共同标记过条目的取值
     next = narrowed({ facetId: 10, valueId: 11, conds: [33] }, { 10: {}, 30: { 31: 1 } })
     assert.deepEqual(chipRows(next), [['facet:30', '类型', [33, 31]], ['facet:20', '演员', []], ['facet:10', '合作导演', []]])
-    // 取值页上没有附加条件：别的维度按这一页的取值收窄，所在维度那一行全列
+    // 取值页上没有附加条件：所在维度那一行同样按这一页的取值收窄，没有合作过的不列
     next = narrowed({ facetId: 10, valueId: 11 }, { 30: { 33: 2 }, 10: {} })
+    assert.deepEqual(chipRows(next), [['facet:30', '类型', [33]], ['facet:20', '演员', []], ['facet:10', '合作导演', []]])
+    next = narrowed({ facetId: 10, valueId: 11 }, { 30: { 33: 2 }, 10: { 11: 2, 12: 1 } })
     assert.deepEqual(chipRows(next), [['facet:30', '类型', [33]], ['facet:20', '演员', []], ['facet:10', '合作导演', [12]]])
+    // 已经选为附加条件的同维度取值始终保留，不论有没有共同条目
+    next = narrowed({ facetId: 10, valueId: 11, conds: [12] }, { 30: {}, 10: {} })
+    assert.deepEqual(chipRows(next).at(-1), ['facet:10', '合作导演', [12]])
     // 传入的数据不被改动
     assert.deepEqual(OVERVIEW, { facets: { 30: { 33: 5, 31: 3 }, 10: { 11: 2, 12: 2 } } })
   })
@@ -3748,11 +3777,11 @@ try {
   await test('cross filter scopes group facets by the picks made outside each of them', async () => {
     const scopes = input => buildCrossFilterScopes(input).map(scope => [scope.facetIds, scope.conds])
     const places = crossInput({}).places
-    // 一行要看的「别的条件」：取值页取值与附加条件里不属于这个维度的，去重、按 id 升序
-    assert.deepEqual(crossFilterOthers({ valueId: null, conds: [] }, places, 30), [])
-    assert.deepEqual(crossFilterOthers({ valueId: 11, conds: [40, 33, 12, 33, 40] }, places, 30), [11, 12, 40])
-    assert.deepEqual(crossFilterOthers({ valueId: 11, conds: [40, 33, 12] }, places, 10), [33, 40])
-    assert.deepEqual(crossFilterOthers({ valueId: null, conds: [32] }, places, 30), [])
+    // 收窄一行的条件：取值页的取值，加上附加条件里不属于这个维度的，去重、按 id 升序
+    assert.deepEqual(crossFilterNarrowing({ valueId: null, conds: [] }, places, 30), [])
+    assert.deepEqual(crossFilterNarrowing({ valueId: 11, conds: [40, 33, 12, 33, 40] }, places, 30), [11, 12, 40])
+    assert.deepEqual(crossFilterNarrowing({ valueId: 11, conds: [40, 33, 12] }, places, 10), [11, 33, 40])
+    assert.deepEqual(crossFilterNarrowing({ valueId: null, conds: [32] }, places, 30), [])
     // 没有条件、停在取值墙上：没有哪一行要收窄
     assert.deepEqual(scopes(crossInput({})), [])
     assert.deepEqual(scopes(crossInput({ facetId: 30 })), [])
@@ -3762,10 +3791,10 @@ try {
     const both = [[[30], [12]], [[10], [33]], [[20], [12, 33]]]
     assert.deepEqual(scopes(crossInput({ conds: [12, 33] })), both)
     assert.deepEqual(scopes(crossInput({ conds: [33, 12] })), both)
-    // 取值页：这一页的取值算已选
-    assert.deepEqual(scopes(crossInput({ facetId: 10, valueId: 11, conds: [33] })), [[[30], [11]], [[10], [33]], [[20], [11, 33]]])
-    assert.deepEqual(scopes(crossInput({ facetId: 10, valueId: 11 })), [[[30, 20], [11]]])
-    // 普通标签对每个维度都是别的条件
+    // 取值页：这一页的取值收窄每一行，包括它自己的维度
+    assert.deepEqual(scopes(crossInput({ facetId: 10, valueId: 11, conds: [33] })), [[[30], [11]], [[10, 20], [11, 33]]])
+    assert.deepEqual(scopes(crossInput({ facetId: 10, valueId: 11 })), [[[30, 10, 20], [11]]])
+    // 普通标签收窄每个维度
     assert.deepEqual(scopes(crossInput({ conds: [40] })), [[[30, 10, 20], [40]]])
     // 历史深层标签算所属维度自己的条件
     assert.deepEqual(scopes(crossInput({ conds: [32] })), [[[10, 20], [32]]])
@@ -3968,11 +3997,10 @@ try {
   await test('cross filter scopes carry expanded tag groups and are only fetched once per revision', async () => {
     const { library, tab } = setup({ facetId: 30, valueId: 31, conds: [11] })
     const lib = library.libraries[0]
-    // 取值页「剧情」加条件「张艺谋」：类型看导演的条件，导演看这一页的取值（含后代），演员两个都看
+    // 取值页「剧情」加条件「张艺谋」：各行都看这一页的取值（含后代），张艺谋不收窄导演自己那一行
     assert.deepEqual(library.crossScopesOf(lib, tab.library), [
-      { facet_ids: [30], tag_groups: [[11]] },
+      { facet_ids: [30, 20], tag_groups: [[11], [31, 32]] },
       { facet_ids: [10], tag_groups: [[31, 32]] },
-      { facet_ids: [20], tag_groups: [[11], [31, 32]] },
     ])
     // 展开方式与文件列表的查询相同
     assert.deepEqual(library.tagGroupsOf(tab.library), [[31, 32], [11]])
@@ -4238,10 +4266,10 @@ try {
       library.invalidate(); await settle()
       assert.equal(bodies.length, 3)
       assert.deepEqual(bodies[2], bodies[1])
-      // 取值页：这一页的取值也算条件
+      // 取值页：这一页的取值也算条件，每一行都看它
       await store.setLibraryView({ facetId: 10, valueId: 12, conds: [] }); await settle()
       assert.equal(bodies.length, 4)
-      assert.deepEqual(bodies[3][1].scopes, [{ facet_ids: [30, 20], tag_groups: [[12]] }])
+      assert.deepEqual(bodies[3][1].scopes, [{ facet_ids: [30, 10, 20], tag_groups: [[12]] }])
       // 取值墙、未整理清单、去掉全部条件：不请求
       await store.setLibraryView({ facetId: 10, valueId: null, conds: [] }); await settle()
       await store.setLibraryView({ facetId: null, valueId: null, conds: [], unsorted: true }); await settle()
@@ -5256,6 +5284,63 @@ try {
     const markup = await renderToString(ssrApp)
     assert.equal((markup.match(/aria-haspopup="dialog"/g) ?? []).length, 2)
     assert.doesNotMatch(markup, /class="value-picker/)
+  })
+
+  await test('value covers float next to the candidate or the chip under the pointer', async () => {
+    const { store, library, tags } = setup()
+    await store.search()
+    // 选择器：刚打开、正在输入时不显示；鼠标移上去或方向键选到时才显示，新建项没有封面
+    const picker = await setupActions('/src/components/library/ValuePicker.vue', {
+      facet: tags.tagMap.get(20), fileIds: [1], exclude: [], mode: 'assign',
+    })
+    try {
+      const { state } = picker
+      const options = state.result.value.options
+      assert.ok(options.length > 0 && options[0].tag)
+      const key = name => ({ key: name, isComposing: false, keyCode: 0, preventDefault() {}, stopPropagation() {} })
+      assert.equal(state.previewTag.value, null)
+      state.pointAt(0)
+      assert.equal(state.previewTag.value.id, options[0].tag.id)
+      // 焦点离开选择器就收起
+      state.handleFocusOut({ relatedTarget: null })
+      assert.equal(state.previewTag.value, null)
+      state.handleKeydown(key('ArrowDown'))
+      assert.equal(state.previewTag.value.id, options[1 % options.length].tag.id)
+      state.query.value = '没有这个人'; await nextTick()
+      assert.equal(state.previewTag.value, null)
+      state.pointAt(0)
+      assert.equal(state.result.value.options[0].tag, null); assert.equal(state.previewTag.value, null)
+    } finally { picker.stop() }
+
+    // 合并时挑目标：选定后接着弹确认框，浮窗先收起
+    const merge = await setupActions('/src/components/library/ValuePicker.vue', {
+      facet: tags.tagMap.get(20), fileIds: [], exclude: [], mode: 'pick',
+    })
+    try {
+      merge.state.pointAt(0)
+      const target = merge.state.previewTag.value
+      await merge.state.commit(merge.state.result.value.options[0])
+      assert.deepEqual(merge.emitted.at(-1), ['pick', target])
+      assert.equal(merge.state.previewTag.value, null)
+    } finally { merge.stop() }
+
+    // 详情栏：停在取值小块上时记着它；换了文件小块随之消失，浮窗不留在原处
+    const props = reactive({
+      file: { ...store.files[0], path: 'A/movies/a.mp4', tag_ids: [31, 40] }, library: library.allLibraries[0], selectedCount: 1,
+    })
+    const meta = await setupActions('/src/components/library/LibraryMetaSection.vue', props)
+    try {
+      const row = meta.state.rows.value.find(item => item.facet.id === 30)
+      meta.state.hoveredChip.value = { tag: row.tags[0], facet: row.facet, el: {} }
+      props.file = { ...props.file, tag_ids: [40] }; await nextTick()
+      assert.equal(meta.state.hoveredChip.value, null)
+    } finally { meta.stop() }
+
+    // 与别处同一套封面：没有设置封面时是同一张灰底，图片载入失败也落到它
+    const fs = await import('node:fs/promises')
+    const popup = await fs.readFile(new URL('../src/components/library/ValueCoverPopup.vue', import.meta.url), 'utf8')
+    assert.match(popup, /<CoverMosaic :files="\[\]" :cover-path="tag\.cover_path" \/>/)
+    assert.match(popup, /pointer-events: none/)
   })
 
   await test('the value picker offers to create a new value under its own wording', async () => {

@@ -135,7 +135,7 @@ export const useLibraryStore = defineStore('library', () => {
     (key, value) => { overviews.value = { ...overviews.value, [key]: value } }
   )
 
-  /** `${媒体库 id}:${各组条件}` → 交叉筛选条各行在「别的条件」下仍有内容的取值 */
+  /** `${媒体库 id}:${各组条件}` → 交叉筛选条各行在收窄条件下仍有内容的取值 */
   const facetCounts = ref<Record<string, LibraryFacetCounts>>({})
   /** 媒体库 id → 新条件的结果还在路上时先照哪一份显示：最近一次「正要它、它也到了」的那一份的键 */
   const facetCountsShown = ref<Record<number, string>>({})
@@ -453,7 +453,7 @@ export const useLibraryStore = defineStore('library', () => {
   /**
    * 交叉筛选条各行要按哪组条件收窄：每组是「这些维度按这组条件统计」。
    *
-   * 一行只被别的维度（与普通标签）上的已选条件收窄，取值页所在的取值也算已选；
+   * 取值页所在的取值收窄每一行，附加条件只收窄别的维度（见 crossFilterNarrowing）；
    * 条件的归属与芯片摆在哪一行用的是同一份 placesOf 索引，展开方式与文件列表的查询相同。
    *
    * @param library 媒体库
@@ -488,7 +488,7 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   /**
-   * 加载收窄结果：各维度在别的已选条件下仍有内容的取值。
+   * 加载收窄结果：各维度在各自的收窄条件下仍有内容的取值。
    *
    * 结果只写自己的键，慢的旧响应盖不掉新条件的结果。请求失败且这个键没有旧数据时
    * 记一份空结果（各行全列）再抛出，不让别的条件的结果一直挂在这组条件上。

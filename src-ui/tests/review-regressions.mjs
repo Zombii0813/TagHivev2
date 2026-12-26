@@ -114,6 +114,85 @@ try {
     // 标签页已经不在了：不报错
     store.setTabPinned('closed-tab', true)
   })
+  await test('UI-04: a custom tab name stays on its own tab, survives persistence and goes with its place', async () => {
+    const { tabTitle, placeTitle } = await server.ssrLoadModule('/src/stores/browserTabs.ts')
+    storage.set(TABS_KEY, JSON.stringify({
+      // 旧版本落盘的数据没有这个字段；不是字符串的一律当作没起过名字
+      tabs: [
+        { id: 't1', workspace: 'A', browseMode: 'folder', currentFolderPath: 'A/x' },
+        { id: 't2', workspace: 'A', browseMode: 'folder', currentFolderPath: 'A/x', customTitle: 3 },
+        { id: 't3', workspace: 'B', browseMode: 'all', customTitle: '待整理' },
+      ],
+      activeId: 't1',
+    }))
+    assert.deepEqual(loadPersistedTabs().tabs.map(item => item.customTitle), ['', '', '待整理'])
+    setActivePinia(createPinia())
+    const store = useFileStore(), app = useAppStore()
+    const titles = () => store.tabList.map(tab => tabTitle(tab))
+    assert.deepEqual(titles(), ['A：x', 'A：x', '待整理'])
+
+    // 同一位置的另一个标签页不受影响；首尾空白去掉
+    store.renameTab('t1', ' 照片 '); await nextTick()
+    assert.deepEqual(titles(), ['照片', 'A：x', '待整理'])
+    assert.deepEqual(JSON.parse(storage.get(TABS_KEY)).tabs.map(item => item.customTitle), ['照片', '', '待整理'])
+    // 换了目录名字也不变，按位置算的标题仍取得到；留空恢复按位置显示
+    const first = store.tabs.get('t1')
+    first.currentFolderPath = 'A/y'
+    assert.equal(tabTitle(first), '照片'); assert.equal(placeTitle(first), 'A：y')
+    store.renameTab('t1', '  ')
+    assert.equal(tabTitle(first), 'A：y')
+    // 标签页已经不在了：不报错
+    store.renameTab('closed-tab', 'x')
+
+    // 所在的工作区被移除、标签页原地重置到别处：名字是冲着原来那里起的，一并清掉
+    await store.closeTab('t2'); await store.closeTab('t3')
+    store.renameTab('t1', '照片')
+    app.workspaces = ['C']; app.activeWorkspace = 'C'
+    await store.closeWorkspaceTabs('A')
+    assert.equal(first.workspace, 'C'); assert.equal(first.customTitle, '')
+    store.renameTab('t1', '照片'); first.workspace = 'gone'
+    store.followAppWorkspace('C', false)
+    assert.equal(first.workspace, 'C'); assert.equal(first.customTitle, '')
+    // 工作区还在、只是换到另一个：名字留着
+    app.workspaces = ['C', 'D']
+    store.renameTab('t1', '照片'); store.followAppWorkspace('D', false)
+    assert.equal(first.workspace, 'D'); assert.equal(first.customTitle, '照片')
+  })
+  await test('UI-04: moveTab reorders the tabs, keeps the active one and persists the order', async () => {
+    const tab = id => ({ id, workspace: 'A', browseMode: 'all' })
+    storage.set(TABS_KEY, JSON.stringify({ tabs: [tab('a'), tab('b'), tab('c'), tab('d')], activeId: 'b' }))
+    setActivePinia(createPinia())
+    const store = useFileStore()
+    const order = () => store.tabList.map(item => item.id).join('')
+    store.moveTab('a', 2); assert.equal(order(), 'bcad')
+    store.moveTab('d', 0); assert.equal(order(), 'dbca')
+    store.moveTab('b', 3); assert.equal(order(), 'dcab')
+    assert.equal(store.activeTabId, 'b')
+    await nextTick()
+    assert.deepEqual(JSON.parse(storage.get(TABS_KEY)).tabs.map(item => item.id), ['d', 'c', 'a', 'b'])
+    // 原地不动、标签页已经不在了：顺序不变
+    store.moveTab('c', 1); store.moveTab('closed-tab', 0)
+    assert.equal(order(), 'dcab')
+  })
+  await test('UI-08-15: the lasso picks files by grid geometry, whether or not their rows are rendered', async () => {
+    const { lassoIndexes } = await server.ssrLoadModule('/src/utils/lassoHit.ts')
+    // 3 列，卡片 100×110（行高 120、上下各留 5），列距 10；第一行左上角在 (20, 40)
+    const grid = { left: 20, top: 40, rowHeight: 120, inset: 5, cellWidth: 100, gap: 10, columns: 3 }
+    const pick = (left, top, right, bottom, count = 8, over = {}) =>
+      lassoIndexes({ left, top, right, bottom }, { ...grid, ...over }, count)
+    // 碰到一角就算；末行不满时没有多余的
+    assert.deepEqual(pick(110, 100, 135, 170), [0, 1, 3, 4])
+    assert.deepEqual(pick(0, 0, 500, 1000), [0, 1, 2, 3, 4, 5, 6, 7])
+    // 只在行、列之间的空隙里，或刚好贴着边：不算
+    assert.deepEqual(pick(120, 50, 130, 100), [])
+    assert.deepEqual(pick(30, 155, 90, 165), [])
+    assert.deepEqual(pick(0, 50, 20, 100), []); assert.deepEqual(pick(30, 0, 90, 45), [])
+    assert.deepEqual(pick(30, 154.5, 90, 165), [0]); assert.deepEqual(pick(30, 155, 90, 165.5), [3])
+    // 滚动之后第一行在视口上方很远：滚出去的行照样算在框里
+    assert.deepEqual(pick(30, -9000, 90, 60, 300, { top: -8960 }).length, 76)
+    // 没有文件、还没量到尺寸
+    assert.deepEqual(pick(0, 0, 500, 500, 0), []); assert.deepEqual(pick(0, 0, 500, 500, 8, { columns: 0 }), [])
+  })
   await test('UI-04: isTabAt tells libraries, workspaces and the global view apart', async () => {
     const library = { libraryId: 3, facetId: null, valueId: null, conds: [], unsorted: false }
     const inLibrary = createTab({ workspace: 'A', browseMode: 'library', library })
@@ -1204,7 +1283,10 @@ try {
       store.clearSelection()
 
       // 资源管理器总按卡片网格渲染：视图模式是列表时点空白处照样清掉目录选择、取消排着的单击
-      state.scrollerRef.value = { scrollTop: 0, getBoundingClientRect: () => ({ left: 0, top: 0, right: 400, bottom: 400 }), querySelectorAll: () => [] }
+      state.scrollerRef.value = {
+        scrollTop: 0, getBoundingClientRect: () => ({ left: 0, top: 0, right: 400, bottom: 400 }), querySelectorAll: () => [],
+        addEventListener() {}, removeEventListener() {},
+      }
       const mouseDown = () => state.handleGridMouseDown({ button: 0, target: fakeTarget(), clientX: 10, clientY: 10, ctrlKey: false, metaKey: false, preventDefault() {} })
       store.viewMode = 'list'
       store.selectFolder('W/a'); state.handleFolderClick(folderDir('W/a'), { detail: 1 })

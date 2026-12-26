@@ -97,7 +97,13 @@
           <i aria-hidden="true"></i><span>{{ row.facet.name }}</span>
         </div>
         <div class="mi-values" :class="{ conflict: row.conflict }" :style="{ '--fc': row.color }">
-          <span v-for="tag in row.tags" :key="tag.id" class="chip">
+          <span
+            v-for="tag in row.tags"
+            :key="tag.id"
+            class="chip"
+            @mouseenter="hoveredChip = { tag, facet: row.facet, el: $event.currentTarget as HTMLElement }"
+            @mouseleave="hoveredChip = null"
+          >
             <button
               type="button"
               class="chip-name"
@@ -164,6 +170,14 @@
       :file-name="file.name"
       :cover-path="file.cover_custom ? file.cover_path : null"
       @set-cover="changeCover"
+    />
+
+    <!-- 光标停在取值上时浮现它的封面 -->
+    <ValueCoverPopup
+      :tag="hoveredChip?.tag ?? null"
+      :facet="hoveredChip?.facet ?? null"
+      :anchor="hoveredChip?.el ?? null"
+      placement="top"
     />
 
     <!-- 维度取值的浮动小弹窗：挂到 body 上（详情栏会滚动、抽屉会裁剪），贴在被点的「添加」按钮下方。
@@ -235,6 +249,7 @@ import type { AssignedPayload } from '../../utils/valuePicker'
 import ThumbnailImage from '../ThumbnailImage.vue'
 import CoverPickerDialog from './CoverPickerDialog.vue'
 import MediaStillStrip from './MediaStillStrip.vue'
+import ValueCoverPopup from './ValueCoverPopup.vue'
 import ValuePicker from './ValuePicker.vue'
 
 const props = defineProps<{
@@ -300,6 +315,11 @@ const rows = computed(() => {
     }
   })
 })
+
+/** 光标停在哪个取值上，旁边浮现它的封面 */
+const hoveredChip = ref<{ tag: Tag; facet: Tag; el: HTMLElement } | null>(null)
+// 取值被移除、换了文件时小块随之消失，不会再有移出事件
+watch(rows, () => { hoveredChip.value = null })
 
 /**
  * 其他标签：文件上不属于任何媒体库的普通标签（文件所在工作区与全局的）。

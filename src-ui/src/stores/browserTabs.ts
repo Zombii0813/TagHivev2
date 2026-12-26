@@ -174,6 +174,8 @@ export interface TabState {
   dirty: boolean
   /** 是否固定：固定后选中别的工作区或媒体库不改写它，也不能关闭 */
   pinned: boolean
+  /** 用户给标签页起的名字，换位置也不变；空串表示没起过，标题按所在位置算 */
+  customTitle: string
 }
 
 /** 落盘的字段子集：不含列表数据与选中项，避免体积膨胀与失效 id */
@@ -192,6 +194,8 @@ export interface PersistedTab {
   library?: LibraryView
   /** 是否固定；旧版本落盘的数据没有这个字段 */
   pinned?: boolean
+  /** 用户起的名字；旧版本落盘的数据没有这个字段 */
+  customTitle?: string
 }
 
 /** 标签页要去的地方：一个媒体库，或一个工作区/全局视图 */
@@ -268,11 +272,26 @@ export function createTab(
     loaded: init.loaded ?? false,
     dirty: init.dirty ?? false,
     pinned: init.pinned ?? false,
+    customTitle: init.customTitle ?? '',
   }
 }
 
 /**
- * 计算标签页的显示标题。
+ * 标签页的显示标题：用户起过名字就用那个，否则按所在位置算。
+ *
+ * @param tab 标签页状态
+ * @param resolveLibraryTitle 媒体库模式下取标题的回调
+ * @returns 标签页显示文案
+ */
+export function tabTitle(
+  tab: TabState,
+  resolveLibraryTitle?: (tab: TabState) => string
+): string {
+  return tab.customTitle || placeTitle(tab, resolveLibraryTitle)
+}
+
+/**
+ * 按所在位置计算标签页的标题。
  *
  * 统一为「工作区名：当前目录名」，各浏览模式一致。位于工作区根目录时
  * 两段同名，只显示一次，避免出现「视频：视频」这样的重复。
@@ -284,9 +303,9 @@ export function createTab(
  *
  * @param tab 标签页状态
  * @param resolveLibraryTitle 媒体库模式下取标题的回调
- * @returns 标签页显示文案
+ * @returns 位置文案
  */
-export function tabTitle(
+export function placeTitle(
   tab: TabState,
   resolveLibraryTitle?: (tab: TabState) => string
 ): string {
@@ -329,6 +348,7 @@ export function toPersisted(tab: TabState): PersistedTab {
     tagIds: tab.searchQuery.tags,
     library: { ...tab.library, conds: [...tab.library.conds] },
     pinned: tab.pinned,
+    customTitle: tab.customTitle,
   }
 }
 
@@ -351,6 +371,7 @@ export function fromPersisted(p: PersistedTab): TabState {
     searchQuery: { tags: p.tagIds },
     library: normalizeLibraryView(p.library),
     pinned: p.pinned === true,
+    customTitle: p.customTitle,
     // 把落盘的层级回填进层级记忆：树窗/资源管理器模式恢复数据时走的是
     // getTabFolder(工作区)，记忆为空会退回工作区根，currentFolderPath
     // 虽然恢复了也会立刻被覆盖掉。folderByWorkspace 本身不落盘
@@ -399,6 +420,7 @@ export function loadPersistedTabs(): {
         tagIds: Array.isArray(t.tagIds) ? t.tagIds.filter((id): id is number => typeof id === 'number' && Number.isInteger(id)) : [],
         library: normalizeLibraryView(t.library),
         pinned: t.pinned === true,
+        customTitle: typeof t.customTitle === 'string' ? t.customTitle : '',
       })
       if (tabs.length >= MAX_TABS) break
     }

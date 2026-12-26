@@ -22,7 +22,7 @@
     />
     <!-- 失败原因放在候选列表上方，选择器不关，改一改可以再试 -->
     <p v-if="error" class="picker-error" role="alert">{{ error }}</p>
-    <div :id="listId" ref="listRef" class="picker-list" role="listbox" :aria-label="`${facet.name}的候选`">
+    <div :id="listId" ref="listRef" class="picker-list" role="listbox" :aria-label="`${facet.name}的候选`" @wheel.passive="wheeled = true" @mouseleave="previewing = false">
       <button
         v-for="(option, index) in result.options"
         :id="optionId(index)"
@@ -34,7 +34,8 @@
         :class="{ cur: index === cursor, create: !option.tag }"
         :aria-selected="index === cursor"
         @mousedown.prevent
-        @mousemove="cursor = index"
+        @mouseenter="wheeled && pointAt(index)"
+        @mousemove="pointAt(index)"
         @click="commit(option)"
       >
         <span class="option-name">
@@ -46,6 +47,7 @@
       </button>
       <div v-if="!result.options.length" class="picker-tip">{{ tip }}</div>
     </div>
+    <ValueCoverPopup :tag="previewTag" :facet="facet" :anchor="previewAnchor" placement="side" />
   </div>
 </template>
 
@@ -57,6 +59,7 @@ import { useLibraryStore } from '../../stores/library'
 import { isExclusiveFacet, useTagStore } from '../../stores/tags'
 import { buildValueOptions, collectFacetValues } from '../../utils/valuePicker'
 import type { AssignedPayload, ValueOption } from '../../utils/valuePicker'
+import ValueCoverPopup from './ValueCoverPopup.vue'
 
 // 同一页面里可能同时有好几个选择器，列表的 id 不能重
 let uid = 0
@@ -147,8 +150,30 @@ const result = computed(() => buildValueOptions(pool.value, query.value, {
   countOf: fileStore.currentLibrary ? countOf : undefined,
 }))
 
+// 光标所在候选的封面：鼠标移上去或用方向键选到时才显示，刚打开、正在输入时不显示；
+// 「新建取值」没有封面可看
+const previewing = ref(false)
+const previewTag = computed(() =>
+  previewing.value && !busy.value ? result.value.options[cursor.value]?.tag ?? null : null
+)
+const previewAnchor = ref<HTMLElement | null>(null)
+watch(previewTag, tag => {
+  previewAnchor.value = tag ? listRef.value?.querySelector<HTMLElement>(`#${optionId(cursor.value)}`) ?? null : null
+}, { flush: 'post' })
+
+// 滚轮滚动后鼠标没动，只有移入事件：光标要跟到鼠标下的候选。
+// 不能一律跟着移入走，弹窗在鼠标下打开、方向键带动列表滚动时也会触发它
+let wheeled = false
+
+function pointAt(index: number) {
+  cursor.value = index
+  previewing.value = true
+}
+
 watch(query, () => {
   cursor.value = 0
+  previewing.value = false
+  wheeled = false
   error.value = ''
 })
 // 候选变少了（例如刚加上的那个不再列出），光标不能悬在列表外面
@@ -195,6 +220,8 @@ function errorText(err: unknown): string {
 async function commit(option: ValueOption) {
   if (busy.value) return
   if (!isAssign.value) {
+    // 接着弹出的确认框不该被封面盖着
+    previewing.value = false
     if (option.tag) emit('pick', option.tag)
     return
   }
@@ -206,6 +233,7 @@ async function commit(option: ValueOption) {
     const outcome = await libraryStore.assignValues(fileIds, props.facet.id, [option.name])
     query.value = ''
     cursor.value = 0
+    previewing.value = false
     emit('assigned', {
       tags: outcome.tags,
       files: outcome.files,
@@ -234,16 +262,17 @@ function revealCursor() {
 function handleKeydown(event: KeyboardEvent) {
   // 输入法组合期间的方向键、回车属于输入法
   if (event.isComposing || event.keyCode === 229) return
+  wheeled = false
   const count = result.value.options.length
   switch (event.key) {
     case 'ArrowDown':
       event.preventDefault()
-      if (count) cursor.value = (cursor.value + 1) % count
+      if (count) pointAt((cursor.value + 1) % count)
       revealCursor()
       break
     case 'ArrowUp':
       event.preventDefault()
-      if (count) cursor.value = (cursor.value - 1 + count) % count
+      if (count) pointAt((cursor.value - 1 + count) % count)
       revealCursor()
       break
     case 'Enter':
@@ -260,9 +289,10 @@ function handleKeydown(event: KeyboardEvent) {
 }
 
 function handleFocusOut(event: FocusEvent) {
-  if (!props.closeOnBlur) return
   const next = event.relatedTarget as Node | null
   if (next && rootRef.value?.contains(next)) return
+  previewing.value = false
+  if (!props.closeOnBlur) return
   // 窗口切走时焦点并没有离开输入框；等一帧再看焦点到底去了哪里
   requestAnimationFrame(() => {
     if (busy.value || !rootRef.value) return

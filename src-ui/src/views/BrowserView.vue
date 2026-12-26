@@ -790,6 +790,7 @@ import FileScrollerArea from '../components/FileScrollerArea.vue'
 import { FILE_PULSE_KEY } from '../components/filePulse'
 import { useFileNavigation } from '../composables/useFileNavigation'
 import { centeredScrollTop, pickLocateTarget, type LocateBox, type LocateViewport } from '../utils/locate'
+import { lassoIndexes, type LassoBox } from '../utils/lassoHit'
 import { fileNameError } from '../utils/fileNames'
 import { directFileCount } from '../utils/folderCount'
 import { fadeInElement } from '../utils/motion'
@@ -2292,14 +2293,13 @@ function handleGridMouseDown(e: MouseEvent) {
 
   // 两种容器形态：
   //   - 虚拟滚动（all/folder/tree）：container 自身不滚动，滚动发生在内部
-  //     的 .vue-recycle-scroller；命中卡片类名为 .grid-cell。
+  //     的 .vue-recycle-scroller；命中按行列几何算（见 lassoIndexes）。
   //   - explorer：container（.explorer-scroll）自身滚动，无虚拟滚动器；
-  //     命中卡片类名为 .explorer-file-cell。
+  //     上方还有目录卡片，直接量每个 .explorer-file-cell。
   const isExplorer = fileStore.browseMode === 'explorer'
   const scrollEl = isExplorer
     ? container
     : container.querySelector<HTMLElement>('.vue-recycle-scroller')
-  const cellSelector = isExplorer ? '.explorer-file-cell' : '.grid-cell'
 
   // 阻止浏览器在 mousedown 上开启文本选择，避免框选时连带选中页面文字
   e.preventDefault()
@@ -2318,6 +2318,8 @@ function handleGridMouseDown(e: MouseEvent) {
     fileStore.clearSelection()
     multiSelectMode.value = false
   }
+  // 这次框进来的文件：框缩回去只去掉它们，按住 Ctrl 追加时原有的选择不动
+  const picked = new Set<number>()
 
   lasso.value = { active: false, x0, y0, x1: x0, y1: y0 }
 
@@ -2327,8 +2329,8 @@ function handleGridMouseDown(e: MouseEvent) {
 
   // ─── 框选时的边缘自动滚动 ───────────────────────────────────
   // 真正滚动的是内部 .vue-recycle-scroller；鼠标靠近其上/下边缘时，
-  // 用 requestAnimationFrame 持续滚动，并每帧以最新鼠标坐标重做命中检测，
-  // 让新滚入视口的卡片也被纳入框选。
+  // 用 requestAnimationFrame 持续滚动，并每帧以最新鼠标坐标重算框选，
+  // 让新滚入视口的卡片也被纳入。
   const EDGE = 48        // 触发自动滚动的边缘感应区高度（px）
   const MAX_SPEED = 32   // 贴边时的最大滚动速度（px/帧）
   let lastClientX = e.clientX
@@ -2338,7 +2340,7 @@ function handleGridMouseDown(e: MouseEvent) {
 
   // 框选锚点固定在「内容坐标」上（复刻资源管理器）：记录按下瞬间的
   // scrollTop，命中/遮罩计算时用当前 scrollTop 反推锚点的实时视口位置。
-  // 这样自动滚动时矩形上边界随内容一起移动，先前框中的项不会因内容上移
+  // 这样滚动时矩形的起点随内容一起移动，先前框中的项不会因内容上移
   // 而滑出矩形被取消选择。横向无滚动，故仅补偿纵向。
   const anchorScrollTop = scrollEl ? scrollEl.scrollTop : 0
   const scrollDelta = () => (scrollEl ? scrollEl.scrollTop - anchorScrollTop : 0)
@@ -2347,9 +2349,6 @@ function handleGridMouseDown(e: MouseEvent) {
   // 锚点当前相对 container 顶部的 Y（供遮罩渲染用）：两种容器的遮罩父元素
   // 都不随内容滚动，故统一按 scrollDelta 反推锚点的实时视口位置。
   const anchorContainerY = () => y0 - scrollDelta()
-
-  // 将鼠标视口 Y 转为遮罩渲染坐标（相对 container 顶部的视口坐标）
-  const lassoY = (clientY: number) => clientY - rect.top
 
   const stopAutoScroll = () => {
     if (autoScrollRaf) {
@@ -2405,71 +2404,102 @@ function handleGridMouseDown(e: MouseEvent) {
         autoScrollRaf = 0
         return
       }
-      // 滚动后视口内容变化，用最新鼠标位置更新框选矩形与命中判定；
-      // 矩形上边界用锚点的实时 container Y（随内容一起移动）
-      const cx = lastClientX - rect.left
-      const cy = lassoY(lastClientY)
-      lasso.value = { active: true, x0, y0: anchorContainerY(), x1: cx, y1: cy }
-      applyHitTest(lastClientX, lastClientY)
+      // 滚动后视口内容变化，用最新鼠标位置更新框选
+      updateLasso()
       autoScrollRaf = requestAnimationFrame(step)
     }
     autoScrollRaf = requestAnimationFrame(step)
   }
 
-  // 命中检测：以鼠标视口坐标（clientX/clientY）为右下角，遍历所有 grid-cell
-  // 判断是否与框选矩形相交。抽成独立函数，move 与 up 均调用一次，
-  // 确保鼠标松开的最终位置（尤其是快速甩到最右列时）一定被纳入判定。
-  const applyHitTest = (clientX: number, clientY: number) => {
+  /** 框里的文件 id。鼠标移出文件区时框只算到文件区的边，看不见的行滚到眼前才算 */
+  const filesInLasso = (): number[] => {
+    if (!scrollEl) return []
+    const sr = scrollEl.getBoundingClientRect()
+    const viewTop = sr.top + scrollEl.clientTop
+    const pointerY = Math.min(Math.max(lastClientY, viewTop), viewTop + scrollEl.clientHeight)
     const ay = anchorClientY()
-    const lx0 = Math.min(e.clientX, clientX)
-    const ly0 = Math.min(ay, clientY)
-    const lx1 = Math.max(e.clientX, clientX)
-    const ly1 = Math.max(ay, clientY)
+    const box: LassoBox = {
+      left: Math.min(e.clientX, lastClientX),
+      top: Math.min(ay, pointerY),
+      right: Math.max(e.clientX, lastClientX),
+      bottom: Math.max(ay, pointerY),
+    }
+    if (isExplorer) {
+      return [...container.querySelectorAll<HTMLElement>('.explorer-file-cell')]
+        .filter(cell => {
+          const cr = cell.getBoundingClientRect()
+          return cr.left < box.right && cr.right > box.left && cr.top < box.bottom && cr.bottom > box.top
+        })
+        .map(cell => Number(cell.dataset.fileId))
+    }
+    const geometry = scrollerAreaRef.value?.getRowGeometry()
+    // 回收的行只改纵向位置，横向位置量哪一行都一样
+    const row = scrollEl.querySelector<HTMLElement>('.grid-row')
+    if (!geometry || !row) return []
+    const files = fileStore.files
+    return lassoIndexes(box, {
+      left: row.getBoundingClientRect().left,
+      top: viewTop + geometry.top - scrollEl.scrollTop,
+      rowHeight: geometry.rowHeight,
+      inset: geometry.inset,
+      cellWidth: gridItemWidth.value,
+      gap: GAP,
+      columns: geometry.columns,
+    }, files.length).map(index => files[index].id)
+  }
 
-    const cells = container.querySelectorAll<HTMLElement>(cellSelector)
-    cells.forEach(cell => {
-      const cr = cell.getBoundingClientRect()
-      const hit = cr.left < lx1 && cr.right > lx0 && cr.top < ly1 && cr.bottom > ly0
-      const id = parseInt(cell.dataset.fileId!)
-      if (!isNaN(id)) {
-        if (hit) fileStore.selectedIds.add(id)
-        else if (!additive) fileStore.selectedIds.delete(id)
-      }
-    })
+  /** 按最新的鼠标与滚动位置重画框，把新框进来的选上、已不在框里的去掉 */
+  const updateLasso = () => {
+    lasso.value = {
+      active: true, x0, y0: anchorContainerY(), x1: lastClientX - rect.left, y1: lastClientY - rect.top,
+    }
+    const hits = new Set(filesInLasso())
+    const selected = fileStore.selectedIds
+    for (const id of picked) {
+      if (hits.has(id)) continue
+      picked.delete(id)
+      selected.delete(id)
+    }
+    for (const id of hits) {
+      if (selected.has(id)) continue
+      picked.add(id)
+      selected.add(id)
+    }
   }
 
   const onMove = (ev: MouseEvent) => {
-    const x1 = ev.clientX - rect.left
-    const y1 = lassoY(ev.clientY)
-    const moved = Math.abs(x1 - x0) > 4 || Math.abs(y1 - y0) > 4
-    lasso.value = { active: moved, x0, y0: anchorContainerY(), x1, y1 }
-
-    if (!moved) return
-    // 记录最新鼠标视口坐标，供自动滚动的每帧命中检测复用
     lastClientX = ev.clientX
     lastClientY = ev.clientY
-    applyHitTest(ev.clientX, ev.clientY)
+    // 挪动超过 4px 才算框选；开始之后框缩得再小也还是框选
+    if (!lasso.value.active && Math.abs(lastClientX - e.clientX) <= 4 && Math.abs(lastClientY - e.clientY) <= 4) return
+    updateLasso()
     // 鼠标靠近上/下边缘时启动窗口跟随滚动
     maybeAutoScroll()
   }
 
+  // 框选途中滚动滚轮：鼠标没动，框和命中也要跟着变
+  const onScroll = () => {
+    if (lasso.value.active) updateLasso()
+  }
+
   const onUp = (ev: MouseEvent) => {
     stopAutoScroll()
-    // 若已进入拖拽框选，用松开位置再做一次命中检测，补齐最后一次 mousemove
-    // 未覆盖到的区域（快速拖拽时 mouseup 常落在最后一次 move 之外）
     if (lasso.value.active) {
-      applyHitTest(ev.clientX, ev.clientY)
-    }
-    // 框选结束后，若选中了文件则进入多选模式
-    if (lasso.value.active && fileStore.selectedIds.size > 0) {
-      multiSelectMode.value = true
+      // 用松开位置再算一次：快速拖拽时 mouseup 常落在最后一次 mousemove 之外
+      lastClientX = ev.clientX
+      lastClientY = ev.clientY
+      updateLasso()
+      // 选中了文件则进入多选模式
+      if (fileStore.selectedIds.size > 0) multiSelectMode.value = true
     }
     lasso.value.active = false
     document.body.classList.remove('taghive-lasso-active')
+    scrollEl?.removeEventListener('scroll', onScroll)
     window.removeEventListener('mousemove', onMove)
     window.removeEventListener('mouseup', onUp)
   }
 
+  scrollEl?.addEventListener('scroll', onScroll, { passive: true })
   window.addEventListener('mousemove', onMove)
   window.addEventListener('mouseup', onUp)
 }

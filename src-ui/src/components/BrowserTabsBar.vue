@@ -2,7 +2,17 @@
   <div class="tabs-bar">
     <!-- 滚动容器：标签条与 + 按钮同处其中，+ 始终紧跟最后一个标签一起滚动 -->
     <div ref="scrollRef" class="tabs-scroll" @wheel="handleWheel">
-      <TransitionGroup name="tab" tag="div" class="tabs-strip" role="tablist" aria-label="浏览标签页">
+      <!-- 拖动排序期间各标签的位移由本组件给，换掉移动动画的类名，免得它跟着每次位移再播一遍 -->
+      <TransitionGroup
+        name="tab"
+        tag="div"
+        class="tabs-strip"
+        :class="{ sorting: !!sorting }"
+        :move-class="sorting ? 'tab-still' : undefined"
+        role="tablist"
+        aria-label="浏览标签页"
+        @click.capture="swallowClickAfterSort"
+      >
         <div
           v-for="tab in fileStore.tabList"
           :key="tab.id"
@@ -13,11 +23,12 @@
           @keydown="handleTabKey(tab.id, $event)"
           :class="[
             'tab-item',
-            { active: tab.id === fileStore.activeTabId, 'drop-active': dropHoverTabId === tab.id, pinned: tab.pinned },
+            { active: tab.id === fileStore.activeTabId, 'drop-active': dropHoverTabId === tab.id, pinned: tab.pinned, dragging: sorting?.tabId === tab.id },
           ]"
-          :style="tabStyle(tab)"
+          :style="[tabStyle(tab), sortStyle(tab.id)]"
           :title="tabTooltip(tab)"
           @click="handleSwitch(tab.id)"
+          @pointerdown="handleSortStart(tab.id, $event)"
           @mousedown.middle.prevent="handleClose(tab.id)"
           @contextmenu.prevent="openTabMenu(tab, $event)"
         >
@@ -41,6 +52,21 @@
           >
             <el-icon><Close /></el-icon>
           </el-button>
+          <!-- 重命名输入框盖在标签上，不改变标签宽度；里面的按键与点击都不归标签页管 -->
+          <input
+            v-if="renamingTabId === tab.id"
+            v-model="renameText"
+            class="tab-rename"
+            :placeholder="autoTitleOf(tab)"
+            aria-label="标签页名称"
+            spellcheck="false"
+            @keydown.stop="handleRenameKey"
+            @blur="commitRename"
+            @click.stop
+            @pointerdown.stop
+            @mousedown.stop
+            @contextmenu.stop
+          />
         </div>
       </TransitionGroup>
 
@@ -76,6 +102,10 @@
           <el-icon><PinIcon /></el-icon>
           <span>{{ menuTab?.pinned ? '取消固定' : '固定' }}</span>
         </div>
+        <div class="context-menu-item" @click="renameMenuTab">
+          <el-icon><EditPen /></el-icon>
+          <span>重命名</span>
+        </div>
         <div class="context-menu-divider" />
         <div
           class="context-menu-item"
@@ -93,11 +123,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Close, Plus, Files, Film, Grid, Folder, FolderOpened } from '@element-plus/icons-vue'
+import { Close, EditPen, Plus, Files, Film, Grid, Folder, FolderOpened } from '@element-plus/icons-vue'
 import { useFileStore } from '../stores/files'
 import { useAppStore } from '../stores/app'
 import { useLibraryStore } from '../stores/library'
-import { tabTitle, MAX_TABS, type TabState } from '../stores/browserTabs'
+import { placeTitle, tabTitle, MAX_TABS, type TabState } from '../stores/browserTabs'
 import PinIcon from './PinIcon.vue'
 import { workspacePalette } from '../utils/workspaceColor'
 import { describeRoot } from '../utils/libraryDisplay'
@@ -111,9 +141,14 @@ const libraryStore = useLibraryStore()
 const scrollRef = ref<HTMLElement>()
 const atMax = computed(() => fileStore.tabList.length >= MAX_TABS)
 
-/** 标签页标题：媒体库里是「库名」或「库名：所在位置」，其余是目录式标题 */
+/** 标签页标题：起过名字的显示名字；媒体库里是「库名」或「库名：所在位置」，其余是目录式标题 */
 function titleOf(tab: TabState): string {
   return tabTitle(tab, libraryStore.tabTitleOf)
+}
+
+/** 不看用户起的名字，只按所在位置算的标题 */
+function autoTitleOf(tab: TabState): string {
+  return placeTitle(tab, libraryStore.tabTitleOf)
 }
 
 /** 按浏览模式取图标，便于在标签页密集时快速区分 */
@@ -132,12 +167,12 @@ function tabIcon(tab: TabState) {
   }
 }
 
-/** 悬停提示展示完整路径，标签宽度有限时用于确认具体位置 */
+/** 悬停提示展示实际位置：标签宽度有限、或标签页改了名时，用它确认在哪 */
 function tabTooltip(tab: TabState): string {
   if (tab.browseMode === 'library') {
     const library = libraryStore.libraryById(tab.library.libraryId)
     if (!library) return '媒体库'
-    return [`媒体库 · ${titleOf(tab)}`, ...library.roots.map(root => describeRoot(root, appStore.workspaces))].join('\n')
+    return [`媒体库 · ${autoTitleOf(tab)}`, ...library.roots.map(root => describeRoot(root, appStore.workspaces))].join('\n')
   }
   if (tab.isGlobalView) return '全部工作区'
   return tab.currentFolderPath || tab.workspace || '新标签页'
@@ -171,6 +206,7 @@ function handleSwitch(tabId: string) {
 async function handleTabKey(tabId: string, event: KeyboardEvent) {
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Delete', 'Enter', ' '].includes(event.key)) return
   if ((event.target as HTMLElement).closest('button')) return
+  if (sorting.value) return
   event.preventDefault()
   if (event.key === 'Delete') { handleClose(tabId); return }
   const tabs = fileStore.tabList
@@ -208,14 +244,14 @@ function handleAdd() {
   })
 }
 
-// ─── 右键菜单（CTX-05）：固定 / 取消固定、关闭 ─────────────────
+// ─── 右键菜单（CTX-05）：固定 / 取消固定、重命名、关闭 ─────────────────
 //
 // 右键不切换标签页：菜单只对被点的那个标签页生效。
 
 const tabMenuVisible = ref(false)
 const tabMenuTrigger = ref<HTMLElement>()
 const menuTabId = ref('')
-// 按 id 现取：菜单开着时标签页被关掉了就取不到，两项都不动作
+// 按 id 现取：菜单开着时标签页被关掉了就取不到，各项都不动作
 const menuTab = computed(() => fileStore.tabList.find(tab => tab.id === menuTabId.value))
 const canCloseMenuTab = computed(() => !!menuTab.value && !menuTab.value.pinned && fileStore.tabList.length > 1)
 // 菜单的定位锚点，第一次右键时才建：setup 阶段不碰 document（测试在 SSR 里直接跑 setup）
@@ -257,6 +293,200 @@ function closeMenuTab() {
   const tab = menuTab.value
   closeTabMenu()
   if (tab) fileStore.closeTab(tab.id)
+}
+
+// ─── 重命名 ─────────────────────────────────────────────────
+//
+// 直接在标签上改：回车或点到别处保存，Esc 放弃，留空恢复按位置显示。
+
+const renamingTabId = ref('')
+const renameText = ref('')
+
+async function renameMenuTab() {
+  const tab = menuTab.value
+  closeTabMenu()
+  if (!tab) return
+  renameText.value = titleOf(tab)
+  renamingTabId.value = tab.id
+  await nextTick()
+  const input = scrollRef.value?.querySelector<HTMLInputElement>('.tab-rename')
+  input?.focus()
+  input?.select()
+}
+
+/** 保存并收起输入框。回车收起时输入框随之失焦，会再进来一次，那次已没有在改名的标签页 */
+function commitRename() {
+  const tab = fileStore.tabList.find(item => item.id === renamingTabId.value)
+  renamingTabId.value = ''
+  if (!tab) return
+  const text = renameText.value.trim()
+  // 没起过名字又原样保存：不算改名，标题继续跟着位置走
+  if (!tab.customTitle && text === autoTitleOf(tab)) return
+  fileStore.renameTab(tab.id, text)
+}
+
+async function handleRenameKey(event: KeyboardEvent) {
+  // 输入法选字时的回车、Esc 归输入法
+  if (event.isComposing) return
+  if (event.key !== 'Enter' && event.key !== 'Escape') return
+  event.preventDefault()
+  const tabId = renamingTabId.value
+  if (event.key === 'Enter') commitRename()
+  else renamingTabId.value = ''
+  // 焦点交还给标签，键盘操作不断档
+  await nextTick()
+  tabElement(tabId)?.focus({ preventScroll: true })
+}
+
+function tabElement(tabId: string): HTMLElement | null {
+  return scrollRef.value?.querySelector<HTMLElement>(`[data-tab-id="${tabId}"]`) ?? null
+}
+
+// ─── 拖动排序 ───────────────────────────────────────────────
+//
+// 用指针事件而不是原生拖放：原生拖放已用来把文件拖到标签页上，两者的
+// dragover / drop 会混在一起。拖动时只给标签加位移，松手才真正改顺序。
+
+/** 按下后移动超过这个距离（像素）才算拖动，否则仍是点击 */
+const SORT_THRESHOLD = 5
+/** 离标签栏两端多近（像素）时自动横向滚动 */
+const SORT_EDGE = 32
+/** 自动滚动每帧的距离（像素） */
+const SORT_SCROLL_STEP = 8
+
+/** 拖动中的状态；没在拖动时为 null */
+const sorting = ref<{
+  tabId: string
+  from: number
+  to: number
+  /** 被拖标签相对原位的位移 */
+  offset: number
+  /** 被拖标签的占位宽度，其余标签按它让位 */
+  span: number
+} | null>(null)
+
+/** 放弃本次按下或拖动；没有按下时为 null */
+let cancelSort: (() => void) | null = null
+/** 拖动之后浏览器还会补一次 click，不能当成切换标签页；没补的话到下一次按下为止 */
+let swallowClick = false
+
+/** 被拖的标签跟着指针走，它越过的标签往反方向让出一个位置 */
+function sortStyle(tabId: string): Record<string, string> {
+  const state = sorting.value
+  if (!state) return {}
+  if (state.tabId === tabId) return { translate: `${state.offset}px 0` }
+  const index = fileStore.tabOrder.indexOf(tabId)
+  if (index > state.from && index <= state.to) return { translate: `${-state.span}px 0` }
+  if (index < state.from && index >= state.to) return { translate: `${state.span}px 0` }
+  return {}
+}
+
+function handleSortStart(tabId: string, event: PointerEvent) {
+  swallowClick = false
+  // 触摸横划是滚动标签栏，不当作排序
+  if (event.button !== 0 || event.pointerType === 'touch' || fileStore.tabList.length < 2) return
+  if ((event.target as HTMLElement).closest('button')) return
+  const scroller = scrollRef.value
+  const element = event.currentTarget as HTMLElement
+  if (!scroller) return
+  cancelSort?.()
+
+  const from = fileStore.tabOrder.indexOf(tabId)
+  const startX = event.clientX
+  const startScroll = scroller.scrollLeft
+  let pointerX = startX
+  let slots: { left: number; right: number }[] = []
+  let lastScroll = startScroll
+  let frame = 0
+
+  const update = () => {
+    const state = sorting.value
+    if (!state) return
+    const own = slots[from]
+    // 标签栏滚动后，被拖的标签仍要停在指针下面
+    const moved = pointerX - startX + scroller.scrollLeft - startScroll
+    state.offset = Math.min(Math.max(moved, slots[0].left - own.left), slots[slots.length - 1].right - own.right)
+    // 被拖标签的前沿越过谁的中线，就排到谁的那一侧
+    const left = own.left + state.offset
+    const right = own.right + state.offset
+    let to = from
+    while (to < slots.length - 1 && right > (slots[to + 1].left + slots[to + 1].right) / 2) to++
+    while (to > 0 && left < (slots[to - 1].left + slots[to - 1].right) / 2) to--
+    state.to = to
+  }
+
+  const autoScroll = () => {
+    const bounds = scroller.getBoundingClientRect()
+    const direction = pointerX < bounds.left + SORT_EDGE ? -1 : pointerX > bounds.right - SORT_EDGE ? 1 : 0
+    if (direction) scroller.scrollLeft += direction * SORT_SCROLL_STEP
+    // 滚轮也会滚动标签栏，同样要跟上
+    if (scroller.scrollLeft !== lastScroll) {
+      lastScroll = scroller.scrollLeft
+      update()
+    }
+    frame = requestAnimationFrame(autoScroll)
+  }
+
+  const onMove = (move: PointerEvent) => {
+    if (move.pointerId !== event.pointerId) return
+    pointerX = move.clientX
+    if (!sorting.value) {
+      if (Math.abs(pointerX - startX) < SORT_THRESHOLD) return
+      slots = fileStore.tabOrder.map((id) => {
+        const rect = tabElement(id)!.getBoundingClientRect()
+        return { left: rect.left, right: rect.right }
+      })
+      const neighbor = from + 1 < slots.length ? slots[from + 1].left - slots[from].left : slots[from].left - slots[from - 1].left
+      sorting.value = { tabId, from, to: from, offset: 0, span: neighbor }
+      closeTabMenu()
+      // 拖出窗口也能继续收到移动与松手
+      element.setPointerCapture(event.pointerId)
+      frame = requestAnimationFrame(autoScroll)
+    }
+    update()
+  }
+
+  const finish = (commit: boolean) => {
+    const state = sorting.value
+    cancelSort = null
+    sorting.value = null
+    cancelAnimationFrame(frame)
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onCancel)
+    window.removeEventListener('blur', onCancel)
+    window.removeEventListener('keydown', onKey, true)
+    if (!state) return
+    swallowClick = true
+    if (commit) fileStore.moveTab(state.tabId, state.to)
+  }
+
+  const onUp = (up: PointerEvent) => {
+    if (up.pointerId === event.pointerId) finish(true)
+  }
+  const onCancel = () => finish(false)
+  const onKey = (key: KeyboardEvent) => {
+    if (key.key !== 'Escape' || !sorting.value) return
+    key.preventDefault()
+    key.stopPropagation()
+    finish(false)
+  }
+
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onCancel)
+  window.addEventListener('blur', onCancel)
+  window.addEventListener('keydown', onKey, true)
+  cancelSort = onCancel
+}
+
+// 拖动途中标签页增减（如快捷键关闭）：记下的位置已对不上，放弃这次拖动
+watch(() => fileStore.tabOrder.length, () => cancelSort?.())
+
+function swallowClickAfterSort(event: MouseEvent) {
+  if (!swallowClick) return
+  swallowClick = false
+  event.stopPropagation()
 }
 
 // ─── 拖拽悬停切换标签页 ─────────────────────────────────────
@@ -399,6 +629,7 @@ onUnmounted(() => {
   window.removeEventListener('dragend', cancelHoverSwitch, true)
   window.removeEventListener('close-context-menus', closeTabMenu)
   if (hoverTimer !== null) clearTimeout(hoverTimer)
+  cancelSort?.()
   // 清理右键菜单锚点 DOM，避免组件多次挂载残留
   tabMenuAnchor?.remove()
   tabMenuAnchor = null
@@ -483,6 +714,8 @@ watch(
   gap: 6px;
   padding: 5px 14px 6px;
   cursor: pointer;
+  /* 拖动时选中文字的话，再拖就成了浏览器自带的文字拖拽 */
+  user-select: none;
   font-size: 13px;
   color: var(--tab-text);
   /*
@@ -561,6 +794,23 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 重命名输入框：盖住图标、文字与关闭按钮，窄标签里也放得下 */
+.tab-rename {
+  position: absolute;
+  inset: 4px 6px;
+  z-index: 1;
+  width: calc(100% - 12px);
+  padding: 0 6px;
+  border: 1px solid var(--color-accent);
+  border-radius: 4px;
+  outline: none;
+  background: var(--color-bg-primary);
+  color: var(--color-text-primary);
+  font: inherit;
+  font-weight: 400;
+  user-select: text;
 }
 
 .tab-close-btn {
@@ -679,6 +929,18 @@ watch(
 /* 其余标签平滑让位 */
 .tab-move {
   transition: transform 0.24s ease;
+}
+
+/*
+ * 拖动排序：位移用独立的 translate 属性，与上面移动动画用的 transform 互不覆盖。
+ * 松手时 .sorting 与位移同时撤掉，被拖的标签由移动动画滑进新位置。
+ */
+.tabs-strip.sorting .tab-item:not(.dragging) {
+  transition: translate 0.18s ease;
+}
+
+.tab-item.dragging {
+  z-index: 3;
 }
 
 /* ─── 右键菜单（弹层内容带着本组件的 scoped 标记，外壳的内边距由全局 .context-menu-popover 去掉） ─── */

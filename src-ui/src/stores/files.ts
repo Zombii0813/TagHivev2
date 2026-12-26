@@ -1195,8 +1195,7 @@ export const useFileStore = defineStore('files', () => {
       // 这个库不在了：落到第一个库的「全部」，没有库就空着
       const next = { ...defaultLibraryView(), libraryId: libraries[0]?.id ?? null }
       if (!isSameLibraryView(next, current)) tab.library = next
-      // 固定的是那个已经不在的库：固定失去意义，一并取消
-      if (current.libraryId !== null) tab.pinned = false
+      if (current.libraryId !== null) releaseTabPlace(tab)
       return
     }
 
@@ -1978,8 +1977,7 @@ export const useFileStore = defineStore('files', () => {
     const last = activeTab.value
     if (last && !last.isGlobalView && last.workspace === ws) {
       const fallback = appStore.activeWorkspace || ''
-      // 固定的是那个已经不在的工作区：固定失去意义，一并取消
-      last.pinned = false
+      releaseTabPlace(last)
       last.workspace = fallback
       last.currentFolderPath = fallback
       last.folderByWorkspace = {}
@@ -2031,8 +2029,7 @@ export const useFileStore = defineStore('files', () => {
     const last = activeTab.value
     if (last && !last.isGlobalView && last.workspace && !valid.has(last.workspace)) {
       const fallback = validWorkspaces[0] || ''
-      // 固定的是那个已经不在的工作区：固定失去意义，一并取消
-      last.pinned = false
+      releaseTabPlace(last)
       last.workspace = fallback
       last.currentFolderPath = fallback
       last.folderByWorkspace = {}
@@ -2072,6 +2069,36 @@ export const useFileStore = defineStore('files', () => {
   function setTabPinned(tabId: string, pinned: boolean) {
     const tab = tabs.value.get(tabId)
     if (tab) tab.pinned = pinned
+  }
+
+  /**
+   * 给一个标签页起名字；只影响这个标签页的标题，不动工作区、目录和媒体库。
+   *
+   * @param tabId 标签页 id
+   * @param title 新名字；留空则恢复按所在位置显示
+   */
+  function renameTab(tabId: string, title: string) {
+    const tab = tabs.value.get(tabId)
+    if (tab) tab.customTitle = title.trim()
+  }
+
+  /**
+   * 把一个标签页挪到指定位置。
+   *
+   * @param tabId 标签页 id
+   * @param toIndex 挪完之后它在标签栏里的序号
+   */
+  function moveTab(tabId: string, toIndex: number) {
+    const from = tabOrder.value.indexOf(tabId)
+    if (from === -1 || from === toIndex) return
+    tabOrder.value.splice(from, 1)
+    tabOrder.value.splice(toIndex, 0, tabId)
+  }
+
+  /** 标签页所在的工作区或媒体库已经不在了：固定与用户起的名字都是冲着它去的，一并取消 */
+  function releaseTabPlace(tab: TabState) {
+    tab.pinned = false
+    tab.customTitle = ''
   }
 
   /** 因标签页已满而没能另开标签页的次数；界面监听它给出提示（store 不碰界面） */
@@ -2117,18 +2144,22 @@ export const useFileStore = defineStore('files', () => {
   }
 
   /**
-   * 固定的工作区标签页所在的地方是否还在。
+   * 工作区标签页所在的地方是否还在。
    *
-   * 全局视图页在还有工作区时才算有地方可固定；工作区页要它的工作区还在清单里
+   * 全局视图页在还有工作区时才算有地方；工作区页要它的工作区还在清单里
    * （空白标签页还没有工作区，不算）。
    *
-   * @param tab 标签页状态
-   * @returns 是固定的工作区标签页、且所在的地方还在时为真
+   * @param tab 标签页状态（不是媒体库视角）
+   * @returns 所在的地方还在时为真
    */
-  function isAnchoredPin(tab: TabState): boolean {
-    if (!tab.pinned || tab.browseMode === 'library') return false
+  function isPlaceAlive(tab: TabState): boolean {
     const app = useAppStore()
     return tab.isGlobalView ? app.workspaces.length > 0 : app.workspaces.includes(tab.workspace)
+  }
+
+  /** 是固定的工作区标签页、且所在的地方还在 */
+  function isAnchoredPin(tab: TabState): boolean {
+    return tab.pinned && tab.browseMode !== 'library' && isPlaceAlive(tab)
   }
 
   /**
@@ -2158,7 +2189,7 @@ export const useFileStore = defineStore('files', () => {
    */
   function followAppWorkspace(workspace: string, isGlobalView: boolean) {
     const tab = activeTab.value
-    if (tab.pinned && tab.browseMode !== 'library') {
+    if (tab.browseMode !== 'library') {
       if (isAnchoredPin(tab)) {
         if (divertPinnedTab({ workspace, isGlobalView }, tab.id)) {
           // 标签页已满、没切走：仍停在固定页。appStore 已被换走，按切换标签页的流程换回来，
@@ -2170,9 +2201,9 @@ export const useFileStore = defineStore('files', () => {
           }
           return
         }
-      } else if (tab.workspace) {
-        // 固定页自己的工作区已经不在了：照旧原地改写，固定失去意义
-        tab.pinned = false
+      } else if (tab.workspace && !isPlaceAlive(tab)) {
+        // 自己的工作区已经不在了：原地改写成新的去处
+        releaseTabPlace(tab)
       }
     }
     setTabWorkspace(workspace, isGlobalView)
@@ -2467,6 +2498,8 @@ export const useFileStore = defineStore('files', () => {
     pruneInvalidTabs,
     setTabWorkspace,
     setTabPinned,
+    renameTab,
+    moveTab,
     tabLimitHits,
     divertPinnedTab,
     pinnedTabStays,

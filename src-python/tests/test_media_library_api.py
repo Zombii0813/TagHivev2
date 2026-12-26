@@ -495,6 +495,20 @@ class TestWallAndSummary:
         }
 
     @pytest.mark.asyncio
+    async def test_facet_counts_narrow_by_the_same_facet(self, repo: Repo):
+        """分面计数：条件与统计的维度可以是同一个，只剩与条件有共同文件的取值。"""
+        data = await self._movies(repo)
+        library, genre = data["library"], data["genre"].id
+        action, comedy = data["action"].id, data["comedy"].id
+
+        assert await self._facet_counts(repo, library.id, [([genre], [[comedy]])]) == {genre: {comedy: 2}}
+        add_file(repo, "movies/both.mkv", (data["action"], data["comedy"]))
+        repo.session.commit()
+        assert await self._facet_counts(repo, library.id, [([genre], [[comedy]])]) == {
+            genre: {comedy: 3, action: 1}
+        }
+
+    @pytest.mark.asyncio
     async def test_facet_counts_each_scope_has_its_own_conditions(self, repo: Repo):
         """分面计数：每个 scope 用自己的条件，本维度上的条件不收窄本维度。"""
         data = await self._movies(repo)
