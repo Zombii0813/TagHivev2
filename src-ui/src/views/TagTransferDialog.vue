@@ -5,6 +5,8 @@
     :title="dialogTitle"
     width="900px"
     :close-on-click-modal="false"
+    :close-on-press-escape="!committing"
+    :show-close="!committing"
     append-to-body
     @closed="handleClosed"
   >
@@ -56,6 +58,10 @@
           <div v-if="summary.libraries_created || summary.meta_written">
             新建媒体库 {{ summary.libraries_created }} 个，写入片名 {{ summary.meta_written }} 条
           </div>
+          <div v-if="summary.covers_written || summary.stills_written">
+            写入封面 {{ summary.covers_written }} 张，照片 {{ summary.stills_written }} 张
+          </div>
+          <div v-if="summary.images_failed">{{ summary.images_failed }} 张图片损坏或缺失，没有导入</div>
           <!-- 包里有直接挂在维度上的关联时才多说这两行 -->
           <template v-if="summary.facet_links_dropped">
             <div>未导入指向浏览维度本身的关联 {{ summary.facet_links_dropped }} 条</div>
@@ -75,7 +81,7 @@
     </div>
 
     <template #footer>
-      <el-button v-if="step === 'preview'" @click="closeDialog">取消</el-button>
+      <el-button v-if="step === 'preview'" :disabled="committing" @click="closeDialog">取消</el-button>
       <el-button
         v-if="step === 'preview'"
         type="primary"
@@ -101,6 +107,7 @@ import {
   type ImportTagDecision,
   type ImportFileDecision,
 } from '../api/tags'
+import { useTagStore } from '../stores/tags'
 import TagConflictTab from './tagTransfer/TagConflictTab.vue'
 import MultiMatchTab from './tagTransfer/MultiMatchTab.vue'
 import UnmatchedTab from './tagTransfer/UnmatchedTab.vue'
@@ -114,6 +121,8 @@ const emit = defineEmits<{
   (e: 'update:modelValue', v: boolean): void
   (e: 'imported'): void
 }>()
+
+const tagStore = useTagStore()
 
 type Step = 'preview' | 'done'
 const step = ref<Step>('preview')
@@ -158,12 +167,14 @@ const summaryHint = computed(() => {
     const decided = fileDecisions.value[e.rel_path]
     const ids = decided !== undefined ? decided : e.candidate_file_ids
     if (ids.length === 0) filesSkip++
-    else filesLink += ids.length
+    // 本来就没有标签的条目只补片名、封面与照片，不算关联
+    else if (e.tag_export_ids.length) filesLink += ids.length
   }
   for (const e of preview.value.multiple) {
     const ids = fileDecisions.value[e.rel_path] ?? []
     if (ids.length === 0) filesSkip++
-    else filesLink += ids.length
+    // 本来就没有标签的条目只补片名、封面与照片，不算关联
+    else if (e.tag_export_ids.length) filesLink += ids.length
   }
   filesSkip += preview.value.unmatched.length
   return { tagsCreate, tagsReuse, tagsMerge, filesLink, filesSkip }
@@ -223,6 +234,7 @@ async function runExport() {
     }
     includeThumbnails = false
   }
+  let progress: { close: () => void } | undefined
   try {
     const wsName = props.workspace.replace(/\\/g, '/').split('/').filter(Boolean).pop() || 'workspace'
     const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
@@ -235,12 +247,17 @@ async function runExport() {
       emit('update:modelValue', false)
       return
     }
-    const data = await tagApi.exportPack(props.workspace, undefined, includeThumbnails)
-    await invoke('write_binary_file', { path: target, content: Array.from(data) })
-    ElMessage.success(`已导出到 ${target}`)
-  } catch (err: any) {
-    ElMessage.error(`导出失败: ${err?.message ?? err}`)
+    progress = ElMessage({ message: '正在导出…', type: 'info', duration: 0 })
+    const result = await tagApi.exportPack(props.workspace, target, includeThumbnails, tagStore.readTagOrder(props.workspace))
+    if (result.images_failed) {
+      ElMessage.warning(`已导出到 ${target}，${result.images_failed} 张图片读不出来，没有带上`)
+    } else {
+      ElMessage.success(`已导出到 ${target}`)
+    }
+  } catch (err) {
+    ElMessage.error(typeof err === 'string' ? `导出失败：${err}` : writeErrorMessage(err, '导出失败'))
   } finally {
+    progress?.close()
     emit('update:modelValue', false)
   }
 }
@@ -257,15 +274,13 @@ async function runImport() {
       emit('update:modelValue', false)
       return
     }
-    const bytes = await invoke<number[]>('read_binary_file', { path })
-    const u8 = new Uint8Array(bytes)
-    const result = await tagApi.importPreview(props.workspace, u8)
+    const result = await tagApi.importPreview(props.workspace, path)
     preview.value = result
     step.value = 'preview'
     activeTab.value = 'tags'
     dialogShown.value = true  // 仅当成功拿到预览后才打开弹窗
-  } catch (err: any) {
-    ElMessage.error(`导入预览失败: ${err?.message ?? err}`)
+  } catch (err) {
+    ElMessage.error(typeof err === 'string' ? `导入预览失败：${err}` : writeErrorMessage(err, '导入预览失败'))
     emit('update:modelValue', false)
   }
 }

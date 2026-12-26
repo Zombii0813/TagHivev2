@@ -1,5 +1,4 @@
-import { apiClient } from './client'
-import { getApiBaseUrl, sessionHeaders } from './baseUrl'
+import { apiClient, PACK_TIMEOUT_MS } from './client'
 import { useAppStore } from '../stores/app'
 import type { Tag, CreateTagRequest, UpdateTagRequest } from '../types'
 
@@ -84,41 +83,18 @@ export const tagApi = {
     })
   },
 
-  // 导出指定 workspace 的标签树与文件标记关联（返回 .thpack 二进制）
-  async exportPack(workspace: string, tagIds?: number[], includeThumbnails: boolean = false): Promise<Uint8Array> {
-    const resp = await fetch(`${getApiBaseUrl()}/api/tags/export`, {
-      method: 'POST',
-      headers: { ...sessionHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        workspace,
-        tag_ids: tagIds ?? null,
-        include_thumbnails: includeThumbnails,
-      }),
-    })
-    if (!resp.ok) {
-      const text = await resp.text()
-      throw new Error(`导出失败: ${resp.status} ${text}`)
-    }
-    const buf = await resp.arrayBuffer()
-    return new Uint8Array(buf)
+  // 把指定 workspace 的标签包写到 target（保存对话框选定的路径）；tagOrder 是标签面板里手工排好的顺序
+  async exportPack(workspace: string, target: string, includeThumbnails: boolean, tagOrder: number[]): Promise<TagExportResult> {
+    return apiClient.post<TagExportResult>(
+      '/api/tags/export',
+      { workspace, target, include_thumbnails: includeThumbnails, tag_order: tagOrder },
+      { timeout: PACK_TIMEOUT_MS },
+    )
   },
 
-  // 上传 .thpack 内容获取导入预览
-  async importPreview(workspace: string, content: Uint8Array): Promise<ImportPreview> {
-    const blob = new Blob([content as BlobPart], { type: 'application/octet-stream' })
-    const resp = await fetch(
-      `${getApiBaseUrl()}/api/tags/import/preview?workspace=${encodeURIComponent(workspace)}`,
-      {
-        method: 'POST',
-        headers: { ...sessionHeaders(), 'Content-Type': 'application/octet-stream' },
-        body: blob,
-      },
-    )
-    if (!resp.ok) {
-      const text = await resp.text()
-      throw new Error(`预览失败: ${resp.status} ${text}`)
-    }
-    return resp.json()
+  // 读取本机的标签包，获取导入预览
+  async importPreview(workspace: string, path: string): Promise<ImportPreview> {
+    return apiClient.post<ImportPreview>('/api/tags/import/preview', { workspace, path }, { timeout: PACK_TIMEOUT_MS })
   },
 
   async importRelocate(req: ImportRelocateRequest): Promise<ImportPreview> {
@@ -126,7 +102,7 @@ export const tagApi = {
   },
 
   async importCommit(req: ImportCommitRequest): Promise<ImportSummary> {
-    return apiClient.post<ImportSummary>('/api/tags/import/commit', req)
+    return apiClient.post<ImportSummary>('/api/tags/import/commit', req, { timeout: PACK_TIMEOUT_MS })
   },
 }
 
@@ -142,6 +118,14 @@ export interface BatchAssignResult {
 }
 
 // ===== 导入导出相关类型 =====
+
+export interface TagExportResult {
+  path: string
+  /** 随包带上的封面与照片数 */
+  images: number
+  /** 源图已不在或读不出来、没能带上的图片数 */
+  images_failed: number
+}
 
 export interface ExportedTagPreview {
   export_id: string
@@ -219,6 +203,12 @@ export interface ImportSummary {
   facet_links_dropped: number
   /** 不可交叉维度里没有写入的关联数：本地已有别的取值的保留本地，同一条记录的第二个取值不写 */
   single_value_skipped?: number
+  /** 写入的封面数：标签、媒体与目录的合计（本地已有封面的不覆盖） */
+  covers_written: number
+  /** 写入的照片数 */
+  stills_written: number
+  /** 需要写入但没能写入的图片数 */
+  images_failed: number
 }
 
 // ===== 浏览维度历史数据的检查与整理 =====

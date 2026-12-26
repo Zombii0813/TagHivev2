@@ -259,18 +259,6 @@ async fn open_file_dialog(
         .map(|p| p.to_string_lossy().to_string()))
 }
 
-/// 写入二进制内容（前端 Uint8Array → number[] 传入）
-#[tauri::command]
-async fn write_binary_file(path: String, content: Vec<u8>) -> Result<(), String> {
-    std::fs::write(&path, &content).map_err(|e| format!("Failed to write file: {}", e))
-}
-
-/// 读取二进制文件，返回字节数组
-#[tauri::command]
-async fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
-    std::fs::read(&path).map_err(|e| format!("Failed to read file: {}", e))
-}
-
 /// 用系统默认程序打开文件（网格双击、Enter、详情栏「打开」共用的唯一入口）。
 ///
 /// Windows 上走 ShellExecuteW，不经过 cmd，文件名里的 `&`、`^`、`%` 不会被解释。
@@ -499,8 +487,6 @@ pub fn run() {
             path_exists,
             save_file_dialog,
             open_file_dialog,
-            write_binary_file,
-            read_binary_file,
             clipboard::read_clipboard_files,
             clipboard::clear_clipboard,
         ])

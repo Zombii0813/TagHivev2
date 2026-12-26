@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import base64
 import gzip
+import io
 import json
+import tempfile
 from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 
 from app.api import routes
-from app.api.models import ImportCommitRequestDTO
+from app.api.models import ImportCommitRequestDTO, ImportPreviewRequestDTO
 from app.db.models import File as FileModel, FileTag, MediaLibrary, MediaLibraryFacet, MediaLibraryRoot, MediaMeta, Tag
 from app.db.repo import Repo, split_media_types
 from app.services.import_session import get_import_store
@@ -39,6 +41,19 @@ WORKSPACE = "E:/ws"
 
 
 # ---------- 测试辅助 ----------
+
+
+def _export(repo: Repo, workspace: str, **options) -> bytes:
+    """导出成标签包，返回文件内容。"""
+    with tempfile.TemporaryDirectory() as folder:
+        target = Path(folder) / "out.thpack"
+        export_workspace(repo, workspace, target, **options)
+        return target.read_bytes()
+
+
+def _parse(raw: bytes) -> ExportPayload:
+    """从内存里的标签包内容解析。"""
+    return parse_thpack(io.BytesIO(raw))
 
 
 def _add_file(repo: Repo, path: str, *, size: int = 100, mtime: float = 1700000000.0) -> FileModel:
@@ -80,11 +95,11 @@ def test_export_then_parse_roundtrip(repo: Repo):
     f = _add_file(repo, f"{WORKSPACE}/docs/readme.md", size=2048, mtime=1733000000.0)
     _link(repo, f, child)
 
-    raw = export_workspace(repo, WORKSPACE)
+    raw = _export(repo, WORKSPACE)
     assert raw[:4] == MAGIC_HEADER
     assert raw[4] == EXPORT_SCHEMA_VERSION
 
-    payload = parse_thpack(raw)
+    payload = _parse(raw)
     assert payload.schema_version == EXPORT_SCHEMA_VERSION
     assert payload.source_workspace == WORKSPACE
     assert {t.name for t in payload.tags} == {"项目", "重要"}
@@ -106,8 +121,8 @@ def test_export_then_parse_roundtrip(repo: Repo):
 def test_export_only_selected_tags(repo: Repo):
     keep = _add_tag(repo, "A")
     drop = _add_tag(repo, "B")
-    raw = export_workspace(repo, WORKSPACE, tag_ids=[keep.id])
-    payload = parse_thpack(raw)
+    raw = _export(repo, WORKSPACE, tag_ids=[keep.id])
+    payload = _parse(raw)
     assert {t.name for t in payload.tags} == {"A"}
 
 
@@ -121,8 +136,8 @@ def test_export_default_no_thumbnail(repo: Repo):
     repo.session.flush()
     _link(repo, f, tag)
 
-    raw = export_workspace(repo, WORKSPACE)
-    payload = parse_thpack(raw)
+    raw = _export(repo, WORKSPACE)
+    payload = _parse(raw)
     assert payload.files[0].thumbnail is None
 
 
@@ -145,8 +160,8 @@ def test_export_include_thumbnail(repo: Repo, tmp_path, monkeypatch):
 
     monkeypatch.setattr(ts_mod, "get_thumbnail_service", lambda: _StubService())
 
-    raw = export_workspace(repo, WORKSPACE, include_thumbnails=True)
-    payload = parse_thpack(raw)
+    raw = _export(repo, WORKSPACE, include_thumbnails=True)
+    payload = _parse(raw)
     assert payload.files[0].thumbnail == base64.b64encode(b"FAKE-THUMB-BYTES").decode("ascii")
 
 
@@ -155,24 +170,24 @@ def test_export_include_thumbnail(repo: Repo, tmp_path, monkeypatch):
 
 def test_parse_rejects_bad_magic():
     with pytest.raises(ThpackFormatError):
-        parse_thpack(b"XXXX\x01garbage")
+        _parse(b"XXXX\x01garbage")
 
 
 def test_parse_rejects_unknown_version():
     bad = MAGIC_HEADER + bytes([99]) + b"garbage"
     with pytest.raises(ThpackFormatError):
-        parse_thpack(bad)
+        _parse(bad)
 
 
 def test_parse_rejects_short():
     with pytest.raises(ThpackFormatError):
-        parse_thpack(b"abc")
+        _parse(b"abc")
 
 
 def test_parse_rejects_corrupt_gzip():
     bad = MAGIC_HEADER + bytes([EXPORT_SCHEMA_VERSION]) + b"not-gzip"
     with pytest.raises(ThpackFormatError):
-        parse_thpack(bad)
+        _parse(bad)
 
 
 # ---------- 匹配引擎：三类输出 ----------
@@ -187,7 +202,7 @@ def test_match_files_unique_multiple_unmatched(repo: Repo):
     _link(repo, f1, tag)
     _link(repo, f2, tag)
     _link(repo, f3, tag)
-    raw = export_workspace(repo, WORKSPACE)
+    raw = _export(repo, WORKSPACE)
 
     # 现在改造 DB 模拟「目标 workspace」：
     # - a.txt 有唯一匹配
@@ -200,7 +215,7 @@ def test_match_files_unique_multiple_unmatched(repo: Repo):
     _add_file(repo, f"{WORKSPACE}/sub1/b.txt", size=200, mtime=2000.0)
     _add_file(repo, f"{WORKSPACE}/sub2/b.txt", size=200, mtime=2000.0)
 
-    payload = parse_thpack(raw)
+    payload = _parse(raw)
     result = match_files(repo, payload, WORKSPACE)
 
     unique_paths = {e.exported.rel_path for e in result.unique}
@@ -219,7 +234,7 @@ def test_match_files_mtime_tolerance(repo: Repo):
     tag = _add_tag(repo, "T")
     f = _add_file(repo, f"{WORKSPACE}/a.txt", size=10, mtime=1000.0)
     _link(repo, f, tag)
-    raw = export_workspace(repo, WORKSPACE)
+    raw = _export(repo, WORKSPACE)
 
     # 模拟目标 DB 中文件 mtime 偏移 1.5 秒（仍在 ±2s 容差内）
     repo.session.query(FileTag).delete()
@@ -227,7 +242,7 @@ def test_match_files_mtime_tolerance(repo: Repo):
     repo.session.flush()
     _add_file(repo, f"{WORKSPACE}/a.txt", size=10, mtime=1001.5)
 
-    payload = parse_thpack(raw)
+    payload = _parse(raw)
     result = match_files(repo, payload, WORKSPACE)
     assert len(result.unique) == 1
     assert not result.unmatched
@@ -238,14 +253,14 @@ def test_match_files_mtime_out_of_tolerance(repo: Repo):
     tag = _add_tag(repo, "T")
     f = _add_file(repo, f"{WORKSPACE}/a.txt", size=10, mtime=1000.0)
     _link(repo, f, tag)
-    raw = export_workspace(repo, WORKSPACE)
+    raw = _export(repo, WORKSPACE)
 
     repo.session.query(FileTag).delete()
     repo.session.query(FileModel).delete()
     repo.session.flush()
     _add_file(repo, f"{WORKSPACE}/a.txt", size=10, mtime=2000.0)
 
-    payload = parse_thpack(raw)
+    payload = _parse(raw)
     result = match_files(repo, payload, WORKSPACE)
     assert len(result.unmatched) == 1
     assert not result.unique
@@ -260,8 +275,8 @@ def test_commit_import_creates_tags_and_links(repo: Repo):
     child = _add_tag(repo, "重要", parent_id=parent.id)
     f = _add_file(repo, f"{WORKSPACE}/a.txt", size=10, mtime=1000.0)
     _link(repo, f, child)
-    raw = export_workspace(repo, WORKSPACE)
-    payload = parse_thpack(raw)
+    raw = _export(repo, WORKSPACE)
+    payload = _parse(raw)
 
     # 切换到「目标 workspace」：清空标签和关联，仅保留同名文件
     repo.session.query(FileTag).delete()
@@ -458,7 +473,7 @@ def test_export_import_roundtrip_with_duplicate_names(repo: Repo):
     _link(repo, file_a, d_zhou)
     _link(repo, file_b, a_zhou)
     file_a_id, file_b_id = file_a.id, file_b.id
-    payload = parse_thpack(export_workspace(repo, WORKSPACE))
+    payload = _parse(_export(repo, WORKSPACE))
 
     # 模拟目标工作区：文件还在，标签与关联清空
     repo.session.query(FileTag).delete()
@@ -533,7 +548,8 @@ def test_preview_marks_only_same_parent_conflicts(repo: Repo):
     assert all(t.existing_tag_id is None for t in preview.tags if not t.conflict)
 
 
-def test_cyclic_parent_links_rejected(repo: Repo):
+@pytest.mark.asyncio
+async def test_cyclic_parent_links_rejected(repo: Repo, tmp_path: Path):
     """父子关系成环的包：提交时抛格式错误，预览阶段返回 400。"""
     for cyclic in (
         _payload(_exported("a", "甲", "b"), _exported("b", "乙", "a")),
@@ -554,8 +570,10 @@ def test_cyclic_parent_links_rejected(repo: Repo):
         "files": [],
     }
     raw = MAGIC_HEADER + bytes([EXPORT_SCHEMA_VERSION]) + gzip.compress(json.dumps(body).encode("utf-8"))
+    pack = tmp_path / "cyclic.thpack"
+    pack.write_bytes(raw)
     with pytest.raises(HTTPException) as error:
-        routes._import_preview_sync(raw, WORKSPACE, repo)
+        await routes.import_preview(ImportPreviewRequestDTO(workspace=WORKSPACE, path=str(pack)), repo=repo)
     assert error.value.status_code == 400
 
 
@@ -641,13 +659,13 @@ def test_v3_roundtrip_restores_facets_libraries_and_meta(repo: Repo):
     repo.create_media_library("别处", ["F:/别的工作区"], "poster", ["video"], None, [])
     film_id, clip_id = film.id, clip.id
 
-    raw = export_workspace(repo, WORKSPACE)
+    raw = _export(repo, WORKSPACE)
 
     # 包的版本号为 4；标签头像与媒体封面是本机绝对路径，不进包
     assert raw[4] == 4 == EXPORT_SCHEMA_VERSION
     text = gzip.decompress(raw[5:]).decode("utf-8")
     assert "cover_path" not in text and ".jpg" not in text
-    payload = parse_thpack(raw)
+    payload = _parse(raw)
     assert payload.schema_version == 4
     kinds = {t.name: t.facet_kind for t in payload.tags}
     assert kinds == {
@@ -702,7 +720,7 @@ def test_v3_library_facets_only_reference_exported_tags(repo: Repo):
     director = _add_facet(repo, "导演")
     repo.create_media_library("电影", [WORKSPACE], "poster", ["video"], None, [genre.id, director.id])
 
-    payload = parse_thpack(export_workspace(repo, WORKSPACE, tag_ids=[director.id]))
+    payload = _parse(_export(repo, WORKSPACE, tag_ids=[director.id]))
 
     assert [t.name for t in payload.tags] == ["导演"]
     assert [library.facet_export_ids for library in payload.libraries] == [(payload.tags[0].export_id,)]
@@ -745,7 +763,8 @@ def test_v3_import_skips_library_with_existing_name(repo: Repo):
 def test_v3_import_fills_only_missing_facet_kind_and_meta(repo: Repo):
     """复用已有标签时只给本地没有维度类型、又满足维度约束的全局顶级标签补上；片名、年份只填本地空着的字段。
 
-    维度本身不能挂文件：文件记录里直接引用维度的关联丢掉并报个数，只剩这种关联的文件算跳过。
+    维度本身不能挂文件：文件记录里直接引用维度的关联丢掉并报个数，只剩这种关联的文件算跳过，
+    片名、年份照样补。
     """
     director = _add_tag(repo, "导演", workspace=None)  # 已有、还不是维度：补上 person
     genre = _add_facet(repo, "类型", "category")  # 已是分类维度：保持 category
@@ -788,7 +807,7 @@ def test_v3_import_fills_only_missing_facet_kind_and_meta(repo: Repo):
     assert (wong.parent_id, wong.workspace) == (director.id, None)
     new_child = repo.session.query(Tag).filter(Tag.name == "新子标签").one()
     assert (new_child.parent_id, new_child.facet_kind, new_child.workspace) == (favorite.id, None, WORKSPACE)
-    assert (summary.meta_written, summary.files_linked, summary.files_skipped) == (2, 2, 2)
+    assert (summary.meta_written, summary.files_linked, summary.files_skipped) == (3, 2, 2)
     assert summary.facet_links_dropped == 2  # a.mkv×导演、d.mkv×类型；没选本地文件的 c.mkv 不算
     links = {(link.file_id, link.tag_id) for link in repo.session.query(FileTag).all()}
     assert (titled.id, wong.id) in links and (titled.id, director.id) not in links
@@ -796,7 +815,8 @@ def test_v3_import_fills_only_missing_facet_kind_and_meta(repo: Repo):
     meta = repo.get_media_meta_map([titled.id, untitled.id, skipped.id, facet_only.id])
     assert (meta[titled.id].title, meta[titled.id].year) == ("本地片名", 1999)
     assert (meta[untitled.id].title, meta[untitled.id].year) == ("新片名", 2001)
-    assert skipped.id not in meta and facet_only.id not in meta
+    assert (meta[facet_only.id].title, meta[facet_only.id].year) == ("只挂维度", 2003)
+    assert skipped.id not in meta
 
 
 def test_import_counts_dropped_facet_links(repo: Repo):
@@ -901,7 +921,7 @@ def test_preview_marks_deep_facet_tags_as_merged(repo: Repo):
 def test_import_cleans_library_roots_like_the_api(repo: Repo):
     """导入的媒体库范围目录与接口同一套规则：嵌套的只留外层，超过上限的整条不建。"""
     too_many = tuple(f"d{i}" for i in range(65))
-    payload = parse_thpack(_pack(3, {
+    payload = _parse(_pack(3, {
         "schema_version": 3,
         "exported_at": "",
         "source_workspace": "E:/old",
@@ -970,7 +990,7 @@ def test_legacy_v1_v2_packages_still_import(repo: Repo, version: int):
     }
     target_id = _add_file(repo, f"{WORKSPACE}/a.txt", size=10, mtime=1000.0).id
 
-    payload = parse_thpack(_pack(version, body))
+    payload = _parse(_pack(version, body))
 
     assert (payload.schema_version, payload.libraries) == (version, ())
     assert [t.facet_kind for t in payload.tags] == [None, None]
@@ -1014,7 +1034,7 @@ def test_v3_parse_sanitizes_untrusted_fields():
         ],
     }
 
-    payload = parse_thpack(_pack(3, body))
+    payload = _parse(_pack(3, body))
 
     assert [t.facet_kind for t in payload.tags] == [None, "person"]
     assert [(f.title, f.year) for f in payload.files] == [("片名", None), (None, None)]
@@ -1039,7 +1059,7 @@ def test_export_carries_facet_multi_and_v3_defaults_to_multi(repo: Repo):
     _add_value(repo, "1990s", era)
     repo.session.flush()
 
-    payload = parse_thpack(export_workspace(repo, WORKSPACE))
+    payload = _parse(_export(repo, WORKSPACE))
     multi = {t.name: t.facet_multi for t in payload.tags}
     assert multi == {"年代": False, "演员": True, "1990s": True}
     assert actor.facet_multi is True
@@ -1055,7 +1075,7 @@ def test_export_carries_facet_multi_and_v3_defaults_to_multi(repo: Repo):
         ],
         "files": [],
     }
-    legacy = parse_thpack(_pack(3, body))
+    legacy = _parse(_pack(3, body))
     # 只有字面值 false 是不可交叉，缺失与不认识的取值一律可交叉
     assert [t.facet_multi for t in legacy.tags] == [True, True, False]
 
@@ -1147,12 +1167,12 @@ async def test_import_routes_report_single_value_skipped(repo: Repo):
              "tag_export_ids": ["nineties"]},
         ],
     }
-    payload = parse_thpack(_pack(4, body))
+    payload = _parse(_pack(4, body))
     match = match_files(repo, payload, WORKSPACE)
     preview = routes._build_preview_dto("token", payload, WORKSPACE, repo, match)
     assert {t.name: t.facet_multi for t in preview.tags} == {"年代": False, "1990s": True}
 
-    token = get_import_store().create(payload, match, WORKSPACE)
+    token = get_import_store().create(payload, match, None, WORKSPACE)
     summary = await routes.import_commit(ImportCommitRequestDTO(token=token), repo=repo)
 
     assert summary.single_value_skipped == 1
@@ -1169,7 +1189,7 @@ def test_parse_rejects_malformed_records():
         {"tags": [], "files": [], "libraries": ["不是对象"]},
     ):
         with pytest.raises(ThpackFormatError):
-            parse_thpack(_pack(3, body))
+            _parse(_pack(3, body))
 
 
 @pytest.mark.asyncio
@@ -1191,7 +1211,7 @@ async def test_import_routes_carry_facet_kind_and_new_counts(repo: Repo):
     # 维度在全局作用域里比对：本地的全局维度「导演」算同级同名
     assert [(t.conflict, t.existing_tag_id) for t in preview.tags] == [(True, existing.id), (False, None)]
 
-    token = get_import_store().create(payload, match, WORKSPACE)
+    token = get_import_store().create(payload, match, None, WORKSPACE)
     result = await routes.import_commit(ImportCommitRequestDTO(token=token), repo=repo)
 
     assert (result.tags_created, result.tags_reused, result.files_linked) == (1, 1, 1)
@@ -1210,7 +1230,7 @@ def test_new_card_styles_round_trip(repo: Repo):
         repo.create_media_library(f"库{style}", [WORKSPACE], style, ["video"], None, [])
     repo.session.commit()
 
-    payload = parse_thpack(export_workspace(repo, WORKSPACE))
+    payload = _parse(_export(repo, WORKSPACE))
     assert {library.name: library.card_style for library in payload.libraries} == {
         f"库{style}": style for style in styles
     }
@@ -1249,7 +1269,7 @@ def test_export_carries_cover_mode_only_when_set(repo: Repo):
     repo.set_media_meta(own.id, {"cover_mode": "thumbnail"})
     repo.session.commit()
 
-    raw = export_workspace(repo, WORKSPACE)
+    raw = _export(repo, WORKSPACE)
 
     assert raw[4] == EXPORT_SCHEMA_VERSION == 4
     body = json.loads(gzip.decompress(raw[5:]).decode("utf-8"))
@@ -1257,7 +1277,7 @@ def test_export_carries_cover_mode_only_when_set(repo: Repo):
     assert records["own.mkv"]["cover_mode"] == "thumbnail"
     assert "cover_mode" not in records["plain.mkv"]
     assert "stills" not in json.dumps(body)
-    payload = parse_thpack(raw)
+    payload = _parse(raw)
     assert {f.rel_path: f.cover_mode for f in payload.files} == {"own.mkv": "thumbnail", "plain.mkv": None}
 
 
@@ -1275,7 +1295,7 @@ def test_parse_ignores_unknown_cover_mode():
             {"rel_path": "d.mkv", "name": "d.mkv", "size": 1, "mtime": 1.0, "tag_export_ids": []},
         ],
     }
-    payload = parse_thpack(_pack(4, body))
+    payload = _parse(_pack(4, body))
     assert [f.cover_mode for f in payload.files] == ["thumbnail", None, None, None]
 
 

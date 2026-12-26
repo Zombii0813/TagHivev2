@@ -680,8 +680,23 @@ FolderNodeDTO.model_rebuild()
 class TagExportRequestDTO(BaseModel):
     """标签导出请求 DTO"""
     workspace: str
+    target: str                          # 标签包的保存路径，已存在时覆盖
     tag_ids: Optional[List[int]] = None  # 为空表示导出 workspace 下所有标签
     include_thumbnails: bool = False     # 是否将本地 small 缩略图（仅图片/视频）以 base64 内联
+    tag_order: List[int] = Field(default_factory=list)  # 标签面板里手工排好的顺序，只存在前端
+
+
+class TagExportResultDTO(BaseModel):
+    """标签导出结果 DTO"""
+    path: str               # 标签包的保存路径
+    images: int             # 随包带上的封面与照片数
+    images_failed: int      # 源图已不在或读不出来、没能带上的图片数
+
+
+class ImportPreviewRequestDTO(BaseModel):
+    """导入预览请求 DTO"""
+    workspace: str
+    path: str  # 标签包的本机路径
 
 
 class ExportedTagDTO(BaseModel):
@@ -762,6 +777,9 @@ class ImportSummaryDTO(BaseModel):
     files_linked: int
     files_skipped: int
     libraries_created: int = 0    # 新建的媒体库数（目标工作区已有同名库的不重复创建）
-    meta_written: int = 0         # 补写了片名或年份的文件数（只填本地为空的字段）
+    meta_written: int = 0         # 补写了片名、年份或封面来源的文件数（只填本地为空的字段）
     facet_links_dropped: int = 0  # 因指向维度本身而没有写入的文件关联数（本地文件 × 维度，同一对只计一次）
     single_value_skipped: int = 0  # 不可交叉维度里没有写入的关联数（本地已有别的取值，或同一条记录里第二个取值）
+    covers_written: int = 0       # 写入的封面数，标签、媒体与目录的合计（本地已有封面的不覆盖）
+    stills_written: int = 0       # 写入的照片数
+    images_failed: int = 0        # 需要写入但包里没有、或内容不能识别的图片数

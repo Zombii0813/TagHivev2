@@ -12,11 +12,10 @@ import os
 import time
 from pathlib import Path
 import shutil
-from datetime import datetime, timezone
 from typing import List, Mapping
 from mimetypes import guess_type
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.responses import FileResponse
 from .preview import PreviewResponse
 from sqlalchemy.orm import Session, selectinload
@@ -76,6 +75,8 @@ from .models import (
     FolderMoveRequestDTO,
     FolderCopyRequestDTO,
     TagExportRequestDTO,
+    TagExportResultDTO,
+    ImportPreviewRequestDTO,
     ExportedTagDTO,
     FileMatchEntryDTO,
     ImportPreviewDTO,
@@ -2365,8 +2366,7 @@ def health_check():
 
 # ========== 标签导入导出 ==========
 
-from fastapi.responses import Response
-
+from ..services.pack_images import PackFile
 from ..services.tag_transfer import (
     ExportPayload,
     ImportPlan,
@@ -2378,6 +2378,7 @@ from ..services.tag_transfer import (
     match_files,
     order_tags_parent_first,
     parse_thpack,
+    save_pack_images,
     TAG_CONFLICT_SKIP,
 )
 from ..services.import_session import get_import_store
@@ -2500,86 +2501,81 @@ def _build_preview_dto(token: str, payload: ExportPayload, target_workspace: str
     )
 
 
-@router.post("/tags/export")
+def validate_save_target(raw: str) -> Path:
+    """校验保存对话框给出的目标路径。
+
+    Args:
+        raw: 请求里的目标路径
+
+    Returns:
+        目标路径
+
+    Raises:
+        HTTPException: 不是绝对路径、父目录不存在或目标是目录（400）
+    """
+    value = (raw or "").strip()
+    if not value:
+        raise HTTPException(status_code=400, detail="没有指定保存位置")
+    target = Path(value)
+    if not target.is_absolute():
+        raise HTTPException(status_code=400, detail="保存位置必须是绝对路径")
+    if not target.parent.is_dir():
+        raise HTTPException(status_code=400, detail="保存位置所在的目录不存在")
+    if target.is_dir():
+        raise HTTPException(status_code=400, detail="保存位置是一个目录")
+    return target
+
+
+@router.post("/tags/export", response_model=TagExportResultDTO)
 @threaded
 def export_tags(
     payload: TagExportRequestDTO,
     repo: Repo = Depends(get_repo),
 ):
-    """导出指定 workspace 的标签树与文件标记关联（.thpack 二进制流）"""
+    """把指定 workspace 的标签树、文件标记关联、媒体库与各处的封面、照片导出成标签包"""
     if not payload.workspace:
         raise HTTPException(status_code=400, detail="workspace 不能为空")
-
-    data = export_workspace(
-        repo,
-        payload.workspace,
-        payload.tag_ids,
-        include_thumbnails=payload.include_thumbnails,
-    )
-
-    workspace_name = Path(payload.workspace).name or "workspace"
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    filename = f"taghive-export-{workspace_name}-{timestamp}.thpack"
-
-    return Response(
-        content=data,
-        media_type="application/octet-stream",
-        headers={"Content-Disposition": _attachment_disposition(filename)},
-    )
-
-
-def _attachment_disposition(filename: str) -> str:
-    """生成能放进响应头的 Content-Disposition。
-
-    响应头按 latin-1 编码，文件名直接写进去时中文等字符会让整个响应 500。
-    这里给出 ASCII 兜底名，真实文件名按 RFC 5987 用 filename* 百分号编码。
-
-    Args:
-        filename: 原始文件名，可含任意 Unicode 字符。
-
-    Returns:
-        Content-Disposition 头的值。
-    """
-    from urllib.parse import quote
-
-    fallback = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_" for ch in filename)
-    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+    target = validate_save_target(payload.target)
+    try:
+        summary = export_workspace(
+            repo,
+            payload.workspace,
+            target,
+            payload.tag_ids,
+            include_thumbnails=payload.include_thumbnails,
+            tag_order=payload.tag_order,
+        )
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"标签包写入失败：{exc.strerror or exc}") from exc
+    return TagExportResultDTO(path=str(target), images=summary.images, images_failed=summary.images_failed)
 
 
 @router.post("/tags/import/preview", response_model=ImportPreviewDTO)
-async def import_preview(
-    request: Request,
-    workspace: str,
+@threaded
+def import_preview(
+    request: ImportPreviewRequestDTO,
     repo: Repo = Depends(get_repo),
 ):
-    """上传 .thpack 并返回预览（标签冲突 + 文件匹配三类清单）
-
-    上传形式: 请求体为 .thpack 原始字节（application/octet-stream），
-    workspace 通过查询参数传入。避免引入 python-multipart 依赖。
-    """
-    if not workspace:
+    """解析本机的 .thpack 并返回预览（标签冲突 + 文件匹配三类清单）"""
+    if not request.workspace:
         raise HTTPException(status_code=400, detail="workspace 不能为空")
-
-    raw = await request.body()
-    if not raw:
-        raise HTTPException(status_code=400, detail="请求体为空")
-
-    from starlette.concurrency import run_in_threadpool
-    return await run_in_threadpool(_import_preview_sync, raw, workspace, repo)
-
-
-def _import_preview_sync(raw: bytes, workspace: str, repo: Repo):
-    """在线程内解析标签包并匹配文件，保持会话顺序访问。"""
+    path = Path(request.path)
+    if not path.is_absolute():
+        raise HTTPException(status_code=400, detail="标签包路径必须是绝对路径")
     try:
-        payload = parse_thpack(raw)
+        pack = PackFile.of(path)
+        with open(path, "rb") as source:
+            payload = parse_thpack(source)
         # 父子关系有环的包在预览阶段就拒绝，不留下无法提交的导入会话
         order_tags_parent_first(payload.tags)
     except ThpackFormatError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"标签包读取失败：{exc.strerror or exc}") from exc
 
-    match_result = match_files(repo, payload, workspace)
-    token = get_import_store().create(payload, match_result, workspace)
-    return _build_preview_dto(token, payload, workspace, repo, match_result)
+    match_result = match_files(repo, payload, request.workspace)
+    token = get_import_store().create(payload, match_result, pack, request.workspace)
+    return _build_preview_dto(token, payload, request.workspace, repo, match_result)
 
 
 @router.post("/tags/import/relocate", response_model=ImportPreviewDTO)
@@ -2596,7 +2592,7 @@ def import_relocate(
     store = get_import_store()
     entry = store.get(request.token)
     if entry is None:
-        raise HTTPException(status_code=404, detail="导入会话已失效，请重新上传")
+        raise HTTPException(status_code=404, detail="导入会话已失效，请重新导入")
 
     match = entry.match
 
@@ -2629,13 +2625,13 @@ def import_commit(
     request: ImportCommitRequestDTO,
     repo: Repo = Depends(get_repo),
 ):
-    """按用户裁决执行导入：单事务写入标签、文件标签关联、片名年份与媒体库"""
+    """按用户裁决执行导入：单事务写入标签、文件标签关联、媒体信息、媒体库与封面"""
     store = get_import_store()
     entry, state = store.claim(request.token)
     if state == "busy":
         raise HTTPException(status_code=409, detail="这次导入正在提交，请等待完成")
     if entry is None:
-        raise HTTPException(status_code=404, detail="导入会话已失效，请重新上传")
+        raise HTTPException(status_code=404, detail="导入会话已失效，请重新导入")
     try:
         summary = _commit_claimed_import(request, entry, repo)
     except BaseException:
@@ -2654,6 +2650,9 @@ def import_commit(
         meta_written=summary.meta_written,
         facet_links_dropped=summary.facet_links_dropped,
         single_value_skipped=summary.single_value_skipped,
+        covers_written=summary.covers_written,
+        stills_written=summary.stills_written,
+        images_failed=summary.images_failed,
     )
 
 
@@ -2669,7 +2668,7 @@ def _commit_claimed_import(request: ImportCommitRequestDTO, entry, repo: Repo):
         commit_import 的统计结果。
 
     Raises:
-        HTTPException: 裁决不合法（400）。
+        HTTPException: 裁决不合法或标签包已不可用（400），图片写入失败（500）。
     """
     plan = ImportPlan(workspace=entry.target_workspace)
     for td in request.tag_decisions:
@@ -2687,7 +2686,15 @@ def _commit_claimed_import(request: ImportCommitRequestDTO, entry, repo: Repo):
             plan.file_decisions[e.exported.rel_path] = list(e.candidates)
 
     try:
-        summary = commit_import(repo, entry.payload, plan)
+        # 先存图片再写库：图多时要一阵子，不能一直占着写锁
+        images = save_pack_images(entry.pack, entry.payload, plan)
+    except ThpackFormatError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"图片写入失败：{exc.strerror or exc}") from exc
+
+    try:
+        summary = commit_import(repo, entry.payload, plan, images)
         repo.session.commit()
     except ValueError as exc:
         repo.session.rollback()

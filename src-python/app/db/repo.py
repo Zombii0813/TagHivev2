@@ -748,7 +748,7 @@ class Repo:
             # 获取该工作空间的标签（包括 workspace 匹配或为空的）
             stmt = select(Tag).where(
                 (Tag.workspace == root_posix) | (Tag.workspace.is_(None))
-            )
+            ).order_by(Tag.id.asc())
             tags = list(self.session.execute(stmt).scalars())
 
             # 计算每个标签在该工作目录下的文件数量
@@ -774,7 +774,7 @@ class Repo:
             return tags
         else:
             # 获取所有标签
-            stmt = select(Tag)
+            stmt = select(Tag).order_by(Tag.id.asc())
             tags = list(self.session.execute(stmt).scalars())
 
             # 批量获取每个标签的文件数量

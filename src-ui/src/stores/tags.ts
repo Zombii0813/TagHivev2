@@ -377,22 +377,19 @@ export const useTagStore = defineStore('tags', () => {
     return effectiveTagIds.value.has(tagId)
   }
 
-  function syncTagOrder(root?: string) {
-    const storageKey = buildTagOrderKey(root)
-    let storedOrder: number[] = []
-
+  /** 读出一个工作区里手工排好的标签顺序；没有记录或记录损坏时是空数组 */
+  function readTagOrder(root?: string): number[] {
     try {
-      const raw = localStorage.getItem(storageKey)
-      if (raw) {
-        const parsed = JSON.parse(raw)
-        if (Array.isArray(parsed)) {
-          storedOrder = parsed.filter((id): id is number => typeof id === 'number')
-        }
-      }
+      const parsed = JSON.parse(localStorage.getItem(buildTagOrderKey(root)) ?? '[]')
+      if (Array.isArray(parsed)) return parsed.filter((id): id is number => typeof id === 'number')
     } catch (error) {
       console.warn('Failed to parse tag order:', error)
     }
+    return []
+  }
 
+  function syncTagOrder(root?: string) {
+    const storedOrder = readTagOrder(root)
     const tagIdSet = new Set(tags.value.map(tag => tag.id))
     const seen = new Set<number>()
     const validStored: number[] = []
@@ -407,7 +404,7 @@ export const useTagStore = defineStore('tags', () => {
       if (!seen.has(id)) missingIds.push(id)
     }
     orderIds.value = [...validStored, ...missingIds]
-    localStorage.setItem(storageKey, JSON.stringify(orderIds.value))
+    persistTagOrder(root)
   }
 
   function persistTagOrder(root?: string) {
@@ -774,6 +771,7 @@ export const useTagStore = defineStore('tags', () => {
     getTagsByIds,
     getDescendantIds,
     toggleExpand,
+    readTagOrder,
     reorderTags,
     assignTagsToFiles,
     removeTagFromFiles,

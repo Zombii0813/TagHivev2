@@ -20,7 +20,6 @@ import shutil
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import quote
 
 import httpx
 import pytest
@@ -541,17 +540,18 @@ def test_trash_path_sends_the_link_itself_with_backslashes(tmp_path: Path, monke
 
 @pytest.mark.asyncio
 async def test_export_with_non_latin_workspace_name(repo: Repo, tmp_path: Path):
-    """工作区目录名含中文时导出不再 500，文件名按 RFC 5987 编码。"""
+    """工作区与保存路径含中文时照常导出，留下的只有标签包本身。"""
     from app.api.models import TagExportRequestDTO
     from app.api.routes import export_tags
 
     ws = tmp_path / "影视 收藏"
     ws.mkdir()
-    response = await export_tags(TagExportRequestDTO(workspace=str(ws)), repo=repo)
-    header = response.headers["content-disposition"]
-    header.encode("latin-1")
-    assert "filename*=UTF-8''" in header
-    assert quote("taghive-export-影视 收藏-", safe="") in header
+    out = tmp_path / "导出"
+    out.mkdir()
+    target = out / "影视 收藏.thpack"
+    result = await export_tags(TagExportRequestDTO(workspace=str(ws), target=str(target)), repo=repo)
+    assert result.path == str(target)
+    assert [item.name for item in out.iterdir()] == [target.name]
 
 
 def test_global_plain_tags_survive_export_and_import(repo: Repo, tmp_path: Path):
@@ -567,7 +567,10 @@ def test_global_plain_tags_survive_export_and_import(repo: Repo, tmp_path: Path)
     row.tags = [four_star, to_watch]
     repo.session.commit()
 
-    payload = parse_thpack(export_workspace(repo, str(ws)))
+    target = tmp_path / "out.thpack"
+    export_workspace(repo, str(ws), target)
+    with open(target, "rb") as stream:
+        payload = parse_thpack(stream)
     by_name = {t.name: t for t in payload.tags}
     assert by_name["评级"].global_scope and by_name["四星"].global_scope
     assert not by_name["待看"].global_scope
@@ -609,7 +612,7 @@ def test_import_session_claim_is_exclusive():
     from app.services.import_session import ImportSessionStore
 
     store = ImportSessionStore()
-    token = store.create(payload=SimpleNamespace(), match=SimpleNamespace(), target_workspace="D:/ws")
+    token = store.create(payload=SimpleNamespace(), match=SimpleNamespace(), pack=None, target_workspace="D:/ws")
     entry, state = store.claim(token)
     assert state == "ok" and entry is not None
     assert store.claim(token) == (None, "busy")
@@ -628,7 +631,8 @@ async def test_concurrent_import_commit_is_rejected_and_failure_releases(repo: R
     from app.services.tag_transfer import MatchResult
 
     store = get_import_store()
-    token = store.create(payload=SimpleNamespace(), match=MatchResult(), target_workspace="D:/ws")
+    payload = SimpleNamespace(tags=(), files=(), folder_covers=())
+    token = store.create(payload=payload, match=MatchResult(), pack=None, target_workspace="D:/ws")
     try:
         store.claim(token)
         with pytest.raises(HTTPException) as busy:

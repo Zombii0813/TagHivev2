@@ -505,8 +505,8 @@ async function onTagsImported() {
   // 导入完成后，主动让 TagPanel 重新拉取当前工作区的标签
   window.dispatchEvent(new CustomEvent('taghive:tags-imported'))
 
-  // 标签包里可能带着媒体库、浏览维度和片名：库清单重新取一遍，
-  // 等标签树也到位后，再让停在媒体库里的标签页按新数据重载
+  // 标签包里可能带着媒体库、浏览维度、片名和各处的封面：库清单重新取一遍，
+  // 等标签树也到位后，再让各标签页按新数据重载
   try {
     await Promise.all([
       libraryStore.loadLibraries(true),
@@ -515,7 +515,8 @@ async function onTagsImported() {
   } catch (error) {
     console.error('Failed to reload media libraries after import:', error)
   }
-  fileStore.queueLibraryRefresh()
+  libraryStore.invalidate()
+  void fileStore.refreshChangedPaths()
 }
 
 // 检查、确认、整理是一串异步步骤：进行中再点菜单不重复发起

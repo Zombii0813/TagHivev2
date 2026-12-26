@@ -29,7 +29,7 @@ from ..db import Repo
 from ..db.models import MediaStill
 from ..services import cover_store
 from .models import MediaStillDTO, MediaStillOrderDTO, MediaStillSaveAsDTO, MediaStillSavedDTO
-from .routes import get_repo
+from .routes import get_repo, validate_save_target
 from .threaded import threaded
 from .uploads import read_image_body
 
@@ -231,31 +231,6 @@ def get_still_image(
     )
 
 
-def _validate_save_target(raw: str) -> Path:
-    """校验另存为的目标路径。
-
-    Args:
-        raw: 请求里的目标路径
-
-    Returns:
-        目标路径
-
-    Raises:
-        HTTPException: 不是绝对路径、父目录不存在或目标是目录（400）
-    """
-    value = (raw or "").strip()
-    if not value:
-        raise HTTPException(status_code=400, detail="没有指定保存位置")
-    target = Path(value)
-    if not target.is_absolute():
-        raise HTTPException(status_code=400, detail="保存位置必须是绝对路径")
-    if not target.parent.is_dir():
-        raise HTTPException(status_code=400, detail="保存位置所在的目录不存在")
-    if target.is_dir():
-        raise HTTPException(status_code=400, detail="保存位置是一个目录")
-    return target
-
-
 def _copy_atomically(source: Path, target: Path) -> None:
     """把文件复制到目标路径：先写同目录的临时文件，再原子替换，失败时删掉临时文件。
 
@@ -295,7 +270,7 @@ def save_still_as(
     source = Path(str(still.path))
     if not source.is_file():
         raise HTTPException(status_code=404, detail="Still image not found on disk")
-    target = _validate_save_target(payload.target)
+    target = validate_save_target(payload.target)
     try:
         _copy_atomically(source, target)
     except OSError as exc:

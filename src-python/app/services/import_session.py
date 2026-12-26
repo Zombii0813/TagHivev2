@@ -1,7 +1,8 @@
 """导入预览的内存级 token 缓存
 
 用于在 /api/tags/import/preview → relocate → commit 三步之间保留
-解析后的 ExportPayload 和正在演进的 MatchResult，避免前端反复上传文件。
+解析后的 ExportPayload 和正在演进的 MatchResult，避免反复解析标签包。图片不进内存，
+只记下标签包文件，提交时再从里面取。
 
 线程安全：使用 threading.Lock；TTL 默认 5 分钟。
 """
@@ -14,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+from .pack_images import PackFile
 from .tag_transfer import ExportPayload, MatchResult
 
 
@@ -25,6 +27,7 @@ class _CacheEntry:
     """单条缓存项"""
     payload: ExportPayload
     match: MatchResult
+    pack: PackFile
     target_workspace: str
     expires_at: float
     committing: bool = False
@@ -50,15 +53,27 @@ class ImportSessionStore:
         self,
         payload: ExportPayload,
         match: MatchResult,
+        pack: PackFile,
         target_workspace: str,
     ) -> str:
-        """新建会话，返回 token"""
+        """新建会话。
+
+        Args:
+            payload: 解析后的标签包
+            match: 文件匹配结果
+            pack: 标签包文件，提交时从里面取图片
+            target_workspace: 目标工作区路径
+
+        Returns:
+            会话令牌
+        """
         with self._lock:
             self._gc()
             token = secrets.token_urlsafe(16)
             self._entries[token] = _CacheEntry(
                 payload=payload,
                 match=match,
+                pack=pack,
                 target_workspace=target_workspace,
                 expires_at=time.time() + self._ttl,
             )

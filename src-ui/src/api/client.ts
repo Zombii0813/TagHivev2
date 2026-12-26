@@ -14,6 +14,9 @@ declare module 'axios' {
  */
 export const DELETE_TIMEOUT_MS = 10 * 60 * 1000
 
+/** 标签包导出、导入的超时：封面和照片随包走，图多时要写几个 GB。 */
+export const PACK_TIMEOUT_MS = 60 * 60 * 1000
+
 // 没有响应时可以安全重发的请求方法：重复执行不会改变结果
 const IDEMPOTENT_METHODS = new Set(['get', 'head', 'options'])
 

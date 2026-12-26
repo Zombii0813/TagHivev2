@@ -42,9 +42,6 @@ export async function resolveApiBaseUrl(refresh = false): Promise<string> {
 
 export function getApiBaseUrl(): string { return cachedBaseUrl ?? '' }
 export function getSessionToken(): string { return session.value?.token ?? '' }
-export function sessionHeaders(): Record<string, string> {
-  return { Authorization: `Bearer ${getSessionToken()}` }
-}
 export function mediaUrl(path: string): string {
   return `${getApiBaseUrl()}${path}${path.includes('?') ? '&' : '?'}session=${encodeURIComponent(getSessionToken())}`
 }
