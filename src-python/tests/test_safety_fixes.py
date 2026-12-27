@@ -683,7 +683,7 @@ async def test_media_info_database_work_runs_off_the_event_loop(repo: Repo, tmp_
     monkeypatch.setattr(repo, "get_file_by_id", tracked_get)
     monkeypatch.setattr(repo, "update_media_info", tracked_update)
     monkeypatch.setattr(media_info, "extract_media_info",
-                        lambda path: SimpleNamespace(duration=12.5, width=640, height=360, bitrate=1000))
+                        lambda path: media_info.MediaInfoResult(duration=12.5, width=640, height=360, bitrate=1000))
 
     result = await get_file_media_info(row.id, repo=repo)
     assert result.duration == 12.5

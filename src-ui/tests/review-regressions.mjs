@@ -477,6 +477,37 @@ try {
     store.removeFile(1); assert.equal(store.selectedCount, 0)
     assert.equal(store.activeTab.selectedRecords.size, 0)
   })
+  await test('UI-03-05: changing the sort also re-sorts the other tabs once they are opened', async () => {
+    const store = useFileStore(), queries = []
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    let gate = null
+    fileApi.search = async query => {
+      queries.push(query.sort_by)
+      const name = query.sort_by
+      if (gate) await gate.promise
+      return { files: [{ id: 1, name, tag_ids: [] }], total: 1, has_more: false }
+    }
+    store.setBrowseMode('all'); await store.reloadCurrentView()
+    const first = store.activeTabId
+    const second = await store.addTab(); await store.reloadCurrentView()
+    assert.equal(store.files[0].name, 'name')
+    // 只重载当前标签页，另一个等切过去再加载，且只加载一次
+    queries.length = 0
+    store.setSort('duration', true); await flush()
+    assert.deepEqual(queries, ['duration'])
+    await store.switchTab(first)
+    assert.equal(store.files[0].name, 'duration'); assert.deepEqual(queries, ['duration', 'duration'])
+    await store.switchTab(second); assert.equal(queries.length, 2)
+    // 切走时还在途中的旧排序请求返回后，不能让标签页停在旧顺序
+    gate = deferred()
+    const stale = store.reloadCurrentView(), released = gate
+    gate = null
+    await store.switchTab(first)
+    store.setSort('size', false); await flush()
+    released.resolve(); await stale
+    await store.switchTab(second)
+    assert.equal(store.files[0].name, 'size'); assert.equal(store.activeTab.isLoading, false)
+  })
   // 直接运行 Vue SFC 的实际 setup/actions；SSR 上下文不挂载 UI，不访问真实文件。
   const setupActions = async path => {
     const { default: component } = await server.ssrLoadModule(path)
@@ -497,11 +528,11 @@ try {
     let timerId = 0, cancelled = 0, reloaded = 0, statusReads = 0, component
     let job = { running: false, processed: 0, total: 0, failed: 0 }
     store.sortBy = 'duration'
-    store.reloadCurrentView = async () => { reloaded++ }
+    store.refreshChangedPaths = async () => { reloaded++ }
     apiClient.get = async () => { statusReads++; return { ...job } }
     apiClient.post = async url => url === '/api/media/coverage'
       ? { known: 4, probed: 4, total: 10 }
-      : (job = { running: true, processed: 1, total: 6, failed: 0 })
+      : (job = { running: true, processed: 1, total: 6, failed: 0, task_id: 'a' })
     apiClient.delete = async () => { cancelled++; job = { ...job, running: false } }
     globalThis.setTimeout = callback => { const id = ++timerId; timers.set(id, callback); return id }
     globalThis.clearTimeout = id => timers.delete(id)
@@ -527,6 +558,126 @@ try {
       store.startScanning(); job.running = true; await state.refresh()
       assert.match(state.summary.value, /任务 · 2/)
     } finally {
+      component?.stop()
+      globalThis.setTimeout = previous.setTimeout; globalThis.clearTimeout = previous.clearTimeout
+      apiClient.get = previous.get; apiClient.post = previous.post; apiClient.delete = previous.delete
+    }
+  })
+  await test('UI-05: sorting by duration probes the current scope by itself and re-sorts the list', async () => {
+    const { apiClient } = await server.ssrLoadModule('/src/api/client.ts')
+    const { wsClient } = await server.ssrLoadModule('/src/api/websocket.ts')
+    await server.ssrLoadModule('/src/components/BackgroundTasks.vue')
+    const store = useFileStore()
+    const previous = { get: apiClient.get, post: apiClient.post, delete: apiClient.delete, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now }
+    const timers = new Map(), launched = []
+    let timerId = 0, cancelled = 0, reloaded = 0, component, launchError = null, launchGate = null, clock = 0
+    Date.now = () => clock
+    let job = { running: false, processed: 0, total: 0, failed: 0 }
+    let cover = { known: 1, probed: 1, total: 5 }
+    const settle = () => new Promise(resolve => setImmediate(resolve))
+    // 触发下一次轮询，返回它原定的间隔
+    const poll = async () => {
+      assert.equal(timers.size, 1)
+      const [[id, { callback, delay }]] = [...timers]
+      timers.delete(id); await callback(); await settle()
+      return delay
+    }
+    const finish = value => { job = { ...job, running: false, processed: job.total, failed: value.total - value.probed }; cover = value }
+    store.sortBy = 'name'
+    store.refreshChangedPaths = async () => { reloaded++ }
+    apiClient.get = async () => ({ ...job })
+    apiClient.post = async (url, body) => {
+      if (url === '/api/media/coverage') return { ...cover }
+      if (launchError) throw launchError
+      launched.push(body)
+      if (launchGate) await launchGate.promise
+      return (job = { running: true, processed: 0, total: cover.total - cover.probed, failed: 0, task_id: `t${launched.length}` })
+    }
+    apiClient.delete = async () => { cancelled++; job = { ...job, running: false } }
+    globalThis.setTimeout = (callback, delay) => { const id = ++timerId; timers.set(id, { callback, delay }); return id }
+    globalThis.clearTimeout = id => timers.delete(id)
+    try {
+      component = await setupActions('/src/components/BackgroundTasks.vue')
+      const { state } = component
+      await settle()
+      assert.equal(launched.length, 0, '其他排序不读时长')
+
+      // 切到时长排序：不点任何文件也开始补探测，跑完后列表重排
+      store.sortBy = 'duration'; await nextTick(); await settle()
+      assert.equal(launched.length, 1); assert.equal(state.job.value.running, true)
+      // 只改升降序不算换范围，不打断正在跑的任务
+      store.sortDesc = !store.sortDesc
+      store.activeTab.searchQuery = { ...store.activeTab.searchQuery, sort_by: 'duration', sort_desc: store.sortDesc, offset: 0 }
+      await nextTick(); await poll()
+      assert.equal(cancelled, 0); assert.equal(launched.length, 1); assert.equal(reloaded, 0)
+      // 任务较长时隔一段时间重排一次，没有新读到的时长就不重排
+      for (let i = 0; i < 12; i++) await poll()
+      assert.equal(reloaded, 0)
+      cover = { known: 3, probed: 3, total: 5 }
+      await poll(); assert.equal(reloaded, 1)
+      await poll(); assert.equal(reloaded, 1)
+      // 有两个文件不可达：跑完重排，再试一遍仍无进展后不再重复启动
+      finish({ known: 3, probed: 3, total: 5 })
+      await poll(); assert.equal(reloaded, 2); assert.equal(launched.length, 2)
+      finish(cover)
+      await poll(); assert.equal(launched.length, 2); assert.equal(reloaded, 2, '一个也没读到时不重排')
+      await poll(); await poll(); assert.equal(launched.length, 2)
+      // 盘接回来后计数不变，过一分钟自动重试
+      clock += 60_000; await poll(); assert.equal(launched.length, 3)
+      finish(cover); await poll(); assert.equal(launched.length, 3)
+      // 读取途中文件又被写入，没有写库：收到变化事件后立即再读，不等一分钟
+      wsClient.emit('file_changed', { path: 'x.mp4' })
+      await poll(); assert.equal(launched.length, 4)
+      finish(cover); await poll(); assert.equal(launched.length, 4)
+      launched.length = 2
+      // 扫描带来新文件：扫描期间不启动，结束后自动补上
+      store.startScanning(); cover = { known: 3, probed: 3, total: 6 }
+      await poll(); assert.equal(launched.length, 2)
+      store.completeScanning(); await poll(); assert.equal(launched.length, 3)
+
+      // 换范围：取消旧范围的任务，尽快为新范围启动
+      store.activeTab.searchText = 'other'; await nextTick(); await settle()
+      assert.equal(cancelled, 1); assert.equal(launched.length, 3)
+      assert.equal(await poll(), 300)
+      assert.equal(launched.length, 4); assert.equal(launched[3].text, 'other')
+
+      // 用户取消后不再自动启动，换范围也一样；重新切到时长排序才恢复
+      await state.cancel(); await settle()
+      assert.equal(cancelled, 2)
+      await poll(); assert.equal(launched.length, 4)
+      store.activeTab.searchText = ''; await nextTick(); await settle()
+      assert.equal(launched.length, 4)
+      store.sortBy = 'name'; await nextTick(); await settle()
+      assert.equal(timers.size, 0)
+      store.sortBy = 'duration'; await nextTick(); await settle()
+      assert.equal(launched.length, 5)
+
+      // 两次查询之间就跑完的任务也要重排
+      const before = reloaded
+      finish({ known: 6, probed: 6, total: 6 }); await poll()
+      assert.equal(reloaded, before + 1); assert.equal(launched.length, 5)
+      // 启动失败不算尝试过，下一次查询重试
+      cover = { known: 6, probed: 6, total: 7 }; launchError = new Error('offline')
+      await poll(); assert.equal(launched.length, 5); assert.match(state.error.value, /启动失败/)
+      launchError = null; await poll(); assert.equal(launched.length, 6)
+
+      // 新复制进来的视频没写完就被读过一次：写完后计数回到旧值，仍要再读
+      finish({ known: 6, probed: 7, total: 7 }); await poll()
+      cover = { known: 6, probed: 6, total: 7 }; await poll()
+      assert.equal(launched.length, 7)
+      finish({ known: 7, probed: 7, total: 7 }); await poll()
+
+      // 启动请求还没返回就切走排序：任务仍被跟踪，结束后入口隐藏
+      cover = { known: 7, probed: 7, total: 8 }; launchGate = deferred()
+      const [[id, { callback }]] = [...timers]; timers.delete(id)
+      const pending = callback(); await settle(); assert.equal(launched.length, 8)
+      store.sortBy = 'name'; await nextTick(); await settle(); assert.equal(timers.size, 0)
+      launchGate.resolve(); await pending
+      assert.equal(state.showDuration.value, true); assert.equal(timers.size, 1)
+      finish({ known: 8, probed: 8, total: 8 }); await poll()
+      assert.equal(state.showDuration.value, false); assert.equal(timers.size, 0)
+    } finally {
+      Date.now = previous.now
       component?.stop()
       globalThis.setTimeout = previous.setTimeout; globalThis.clearTimeout = previous.clearTimeout
       apiClient.get = previous.get; apiClient.post = previous.post; apiClient.delete = previous.delete

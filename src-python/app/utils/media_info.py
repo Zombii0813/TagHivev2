@@ -201,6 +201,8 @@ def _probe_with_ffprobe(path: Path) -> MediaInfoResult:
             capture_output=True,
             text=True,
             timeout=15,
+            # sidecar 没有控制台，不加这个标志时 Windows 会为 ffprobe 弹出窗口
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if completed.returncode != 0:
             return MediaInfoResult()
@@ -244,6 +246,26 @@ def _merge(primary: MediaInfoResult, fallback: MediaInfoResult) -> MediaInfoResu
         height=primary.height if primary.height is not None else fallback.height,
         bitrate=primary.bitrate if primary.bitrate is not None else fallback.bitrate,
     )
+
+
+def is_readable(path: Path) -> bool:
+    """检查文件此刻能否打开并读取。
+
+    extract_media_info 会吞掉打开失败，返回的空结果分不清「内容解析不出」与
+    「暂时打不开」（磁盘断开、被其他程序独占）；后者不应记为已探测。
+
+    Args:
+        path: 文件路径。
+
+    Returns:
+        能读取为 True。
+    """
+    try:
+        with open_media(path) as source:
+            source.read(1)
+        return True
+    except OSError:
+        return False
 
 
 def extract_duration(path: Path) -> Optional[float]:

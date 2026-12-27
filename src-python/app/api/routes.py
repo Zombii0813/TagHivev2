@@ -592,7 +592,7 @@ def get_file_media_info(
     Raises:
         HTTPException: 文件记录不存在（404）。
     """
-    from app.utils.media_info import extract_media_info, is_media_file
+    from app.utils.media_info import extract_media_info, is_media_file, is_readable
 
     file_row = repo.get_file_by_id(file_id)
     if not file_row:
@@ -616,6 +616,9 @@ def get_file_media_info(
         return MediaInfoDTO(file_id=file_id)
 
     info = extract_media_info(file_path)
+    # 暂时读不了（被其他程序独占、磁盘断开）：不落库，之后还能再读
+    if info.is_empty and not is_readable(file_path):
+        return MediaInfoDTO(file_id=file_id)
     repo.update_media_info(
         file_id,
         duration=info.duration,

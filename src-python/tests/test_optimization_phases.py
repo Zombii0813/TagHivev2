@@ -1,6 +1,7 @@
 """第二轮分阶段优化的行为回归。"""
 
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -217,6 +218,8 @@ def test_media_coverage_and_probe_snapshot(repo, tmp_path, monkeypatch):
     from app.api import media
     from app.utils.media_info import MediaInfoResult
     root = tmp_path / 'media'; root.mkdir()
+    for name in ('a.mp4', 'b.mp4'):
+        (root / name).write_bytes(b'')
     first = repo.upsert_file(make_meta((root / 'a.mp4').as_posix(), type_='video'))
     second = repo.upsert_file(make_meta((root / 'b.mp4').as_posix(), type_='video'))
     repo.session.commit()
@@ -239,6 +242,103 @@ def test_media_coverage_and_probe_snapshot(repo, tmp_path, monkeypatch):
     assert repo.get_file_by_id(second.id).duration is None
     assert media.probe_status()['cancelled'] is True
     assert media.coverage.__wrapped__(scope, repo)['known'] == 1
+
+
+def _run_probe(media, scope, repo):
+    """启动补探测并等它结束，返回最后的任务状态。"""
+    media.start_probe.__wrapped__(scope, repo)
+    deadline = time.monotonic() + 30
+    while media.probe_status()['running'] and time.monotonic() < deadline:
+        time.sleep(.01)
+    repo.session.expire_all()
+    return media.probe_status()
+
+
+def test_probe_covers_whole_scope_and_fixes_duration_order(repo, tmp_path, monkeypatch):
+    """一次补探测覆盖超过 1000 项的整个范围，之后按时长排序的结果正确。"""
+    from app.api import media
+    from app.utils.media_info import MediaInfoResult
+    total = 1005
+    for i in range(total):
+        path = tmp_path / f'{i}.mp4'; path.write_bytes(b'')
+        repo.upsert_file(make_meta(path.as_posix(), type_='video'))
+    repo.session.commit()
+    query = SearchQuery(root=tmp_path.as_posix(), sort_by='duration')
+    # 先查一次，确认写回时长后不会命中旧的分页缓存
+    repo.search_with_offset(query, limit=5)
+    # 时长与入库次序相反，排序只能来自读到的时长
+    monkeypatch.setattr(media, 'extract_media_info', lambda path: MediaInfoResult(duration=total - int(path.stem)))
+    status = _run_probe(media, media.MediaScope(root=tmp_path.as_posix()), repo)
+    assert (status['processed'], status['failed']) == (total, 0)
+    names = [item.name for item in repo.search_with_offset(query, limit=5).items]
+    assert names == [f'{total - 1 - i}.mp4' for i in range(5)]
+
+
+def test_probe_leaves_unreachable_files_unprobed(repo, tmp_path, monkeypatch):
+    """文件不可达时不标记已处理，盘接回来后能读到；损坏的文件只读一次。"""
+    from app.api import media
+    from app.utils.media_info import MediaInfoResult
+    offline, broken, pulled = (tmp_path / name for name in ('offline.mp4', 'broken.mp4', 'pulled.mp4'))
+    broken.write_bytes(b''); pulled.write_bytes(b'')
+    ids = [repo.upsert_file(make_meta(p.as_posix(), type_='video')).id for p in (offline, broken, pulled)]
+    repo.session.commit()
+
+    def probe(path):
+        """损坏的文件读不出信息；pulled 在读取途中断开。"""
+        if path.name == 'pulled.mp4':
+            path.unlink()
+        return MediaInfoResult()
+    monkeypatch.setattr(media, 'extract_media_info', probe)
+    scope = media.MediaScope(root=tmp_path.as_posix())
+    status = _run_probe(media, scope, repo)
+    assert (status['processed'], status['failed']) == (3, 3)
+    assert [repo.get_file_by_id(i).media_probed or 0 for i in ids] == [0, 1, 0]
+
+    offline.write_bytes(b''); pulled.write_bytes(b'')
+    monkeypatch.setattr(media, 'extract_media_info', lambda path: MediaInfoResult(duration=7))
+    assert _run_probe(media, scope, repo)['total'] == 2
+    assert [repo.get_file_by_id(i).duration for i in ids] == [7, None, 7]
+
+
+def test_locked_file_is_not_marked_probed(repo, tmp_path, monkeypatch):
+    """文件存在但暂时打不开时，补探测与详情接口都不标记已处理。"""
+    from app.api import media, routes
+    from app.utils import media_info
+    locked = tmp_path / 'locked.mp4'; locked.write_bytes(b'x')
+    file_id = repo.upsert_file(make_meta(locked.as_posix(), type_='video')).id
+    repo.session.commit()
+
+    def refuse(path):
+        """模拟被其他程序独占。"""
+        raise PermissionError(path)
+    monkeypatch.setattr(media_info, 'open_media', refuse)
+    assert _run_probe(media, media.MediaScope(root=tmp_path.as_posix()), repo)['failed'] == 1
+    assert routes.get_file_media_info.__wrapped__(file_id, False, repo).duration is None
+    repo.session.expire_all()
+    assert not repo.get_file_by_id(file_id).media_probed
+
+
+def test_probe_skips_rest_of_unreachable_root(repo, tmp_path, monkeypatch):
+    """盘或共享根不可达时只等一次，不逐个文件重试。"""
+    from app.api import media
+    for i in range(5):
+        repo.upsert_file(make_meta((tmp_path / f'{i}.mp4').as_posix(), type_='video'))
+    repo.session.commit()
+    tried = []
+    monkeypatch.setattr(media, 'is_readable', lambda path: tried.append(path) or False)
+    monkeypatch.setattr(media, '_root_reachable', lambda anchor: False)
+    status = _run_probe(media, media.MediaScope(root=tmp_path.as_posix()), repo)
+    assert (status['processed'], status['failed'], len(tried)) == (5, 5, 1)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='盘符与 UNC 路径')
+@pytest.mark.parametrize('root', ['Q:\\', 'Q:/', '\\\\nas\\share'])
+def test_coverage_counts_files_directly_under_drive_root(repo, root):
+    """直接加盘符根或共享根为工作区时，根目录下的文件也算在范围内。"""
+    from app.api import media
+    repo.upsert_file(make_meta((Path(root) / 'a.mp4').as_posix(), type_='video'))
+    repo.session.commit()
+    assert media.coverage.__wrapped__(media.MediaScope(root=root, direct_root=root), repo)['total'] == 1
 
 
 @pytest.mark.asyncio

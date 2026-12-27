@@ -2412,6 +2412,22 @@ export const useFileStore = defineStore('files', () => {
     setTabWorkspace(workspace, isGlobalView)
   }
 
+  /**
+   * 排序变了：重载当前标签页，其他标签页标记过期，切过去时再按新排序加载。
+   *
+   * 排序由全部标签页共用。其他标签页正在途中的请求带的是旧排序，一并作废，
+   * 否则它返回时会清掉过期标记，切过去仍是旧顺序。
+   */
+  function applySortChange() {
+    for (const tab of tabs.value.values()) {
+      if (tab.id === activeTabId.value || !tab.isLoading) continue
+      invalidateRequests(tab.id)
+      tab.isLoading = false
+    }
+    markTabsDirty(activeTabId.value)
+    void reloadCurrentView()
+  }
+
   // 切换排序字段：同字段切换升/降序，异字段切换到升序，随后按当前视图重载
   function setSortBy(field: string) {
     if (sortBy.value === field) {
@@ -2420,14 +2436,14 @@ export const useFileStore = defineStore('files', () => {
       sortBy.value = field
       sortDesc.value = false
     }
-    reloadCurrentView()
+    applySortChange()
   }
 
   // 明确指定排序字段与方向，随后按当前视图重载
   function setSort(field: string, desc: boolean) {
     sortBy.value = field
     sortDesc.value = desc
-    reloadCurrentView()
+    applySortChange()
   }
 
   // 以下就地更新类操作遍历所有标签页：同一文件可能同时出现在多个标签页的
