@@ -382,8 +382,8 @@ const submitting = ref(false)
 const editFileId = ref<number | null>(null)
 // 媒体库视角下打开弹窗时文件的路径：按它只列文件所在工作区与全局的标签；工作区视角为空
 const dialogFilePath = ref<string | null>(null)
-// 文件原有的、弹窗里没列出的标签（维度与取值、别的工作区的标签）；保存时原样并回去
-const hiddenTagIds = ref<number[]>([])
+// 打开弹窗时勾着的标签：保存时只提交与它的差别，没列出的标签（维度与取值、别的工作区的）不受影响
+const openedTagIds = ref<number[]>([])
 
 /**
  * 标签在弹窗里是否不列出。
@@ -412,9 +412,9 @@ function openTagDialog() {
   const tagIds = file.tag_ids
   editFileId.value = file.id
   dialogFilePath.value = inLibraryView.value ? (file.path ?? '') : null
-  // 不列出的单独记下，保存时并回去
+  // 打开时勾着的另记一份，保存时只提交与它的差别
   selectedTagIds.value = tagIds.filter(id => !hiddenInDialog(id, dialogFilePath.value))
-  hiddenTagIds.value = tagIds.filter(id => hiddenInDialog(id, dialogFilePath.value))
+  openedTagIds.value = [...selectedTagIds.value]
   showTagDialog.value = true
 }
 
@@ -621,15 +621,15 @@ async function openFolder() {
 async function confirmRemoveTag(tag: { id: number; name: string; color?: string }) {
   if (!selectedFile.value || submitting.value) return
   const fileId = selectedFile.value.id
-  const newTagIds = selectedFile.value.tag_ids.filter(id => id !== tag.id)
+  const kept = selectedFile.value.tag_ids.filter(id => id !== tag.id)
   submitting.value = true
   try {
     try {
       await ElMessageBox.confirm(`确定要移除标签 "${tag.name}" 吗？`, '确认移除', { type: 'warning' })
     } catch { return }
-    const resp = await fileApi.updateTags(fileId, { tag_ids: newTagIds, mode: 'replace' })
-    // 以后端的结果为准：不可交叉维度里新加的取值会替换原有的
-    fileStore.updateFileTags(fileId, resp?.tag_ids ?? newTagIds)
+    // 只提交要去掉的这一个：手里的标签清单可能已经过期，整体替换会丢掉后来加的
+    const resp = await fileApi.updateTags(fileId, { tag_ids: [tag.id], mode: 'remove' })
+    fileStore.updateFileTags(fileId, resp?.tag_ids ?? kept)
     await tagStore.reloadTags()
     ElMessage.success('标签已移除')
   } catch (error: any) { ElMessage.error(error?.response?.data?.detail || '标签移除失败') }
@@ -639,13 +639,22 @@ async function confirmRemoveTag(tag: { id: number; name: string; color?: string 
 async function saveTags() {
   if (editFileId.value === null || submitting.value) return
   const fileId = editFileId.value
-  // 接口是整体替换（replace）：弹窗里没列出的标签（维度与取值、别的工作区的）要并回去，不能悄悄去掉
-  const tagIds = [...new Set([...selectedTagIds.value, ...hiddenTagIds.value])]
+  // 只提交在弹窗里改动的：没列出的标签（维度与取值、别的工作区的）与打开弹窗之后别处加的都不受影响
+  const wanted = new Set(selectedTagIds.value), original = new Set(openedTagIds.value)
+  const added = [...wanted].filter(id => !original.has(id))
+  const removed = [...original].filter(id => !wanted.has(id))
   submitting.value = true
   try {
-    const resp = await fileApi.updateTags(fileId, { tag_ids: tagIds, mode: 'replace' })
-    // 以后端的结果为准：不可交叉维度里新加的取值会替换原有的
-    fileStore.updateFileTags(fileId, resp?.tag_ids ?? tagIds)
+    if (added.length) {
+      const resp = await fileApi.updateTags(fileId, { tag_ids: added, mode: 'add' })
+      if (resp?.tag_ids) fileStore.updateFileTags(fileId, resp.tag_ids)
+      else fileStore.addTagsToFile(fileId, added)
+    }
+    if (removed.length) {
+      const resp = await fileApi.updateTags(fileId, { tag_ids: removed, mode: 'remove' })
+      if (resp?.tag_ids) fileStore.updateFileTags(fileId, resp.tag_ids)
+      else fileStore.removeTagsFromFiles([fileId], removed)
+    }
     await tagStore.reloadTags()
     showTagDialog.value = false
     ElMessage.success('标签更新成功')

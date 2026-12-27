@@ -992,6 +992,7 @@ async function onWorkspaceDrop(ws: string, event: DragEvent) {
         ElMessage.success(`已复制 ${r.files.length} 个文件到「${getWorkspaceName(ws)}」`)
       } else {
         const r = await fileApi.move(drag.fileIds, targetDir, ws)
+        fileStore.updateFileRecords(r.files)
         ElMessage.success(`已移动 ${r.files.length} 个文件到「${getWorkspaceName(ws)}」`)
       }
     } else if (drag.kind === 'folder' && drag.folderPath) {
@@ -1005,7 +1006,8 @@ async function onWorkspaceDrop(ws: string, event: DragEvent) {
         await folderApi.copyFolder(drag.folderPath, targetDir)
         ElMessage.success(`已复制文件夹到「${getWorkspaceName(ws)}」`)
       } else {
-        await folderApi.moveFolder(drag.folderPath, targetDir, ws)
+        const result = await folderApi.moveFolder(drag.folderPath, targetDir, ws)
+        fileStore.updateFileRecords(result.files)
         ElMessage.success(`已移动文件夹到「${getWorkspaceName(ws)}」`)
       }
     }

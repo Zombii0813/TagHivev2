@@ -183,19 +183,23 @@ try {
     assert.equal(queries.at(-1).sort_by, 'size')
   })
 
-  await test('TEST-017: changing conditions clears the selection, reloading the same place keeps it', async () => {
+  await test('TEST-017: conditions and reloads keep the selection, another value page clears it', async () => {
     const { store, tags, queries } = setup({ facetId: 30, valueId: 31 })
     await store.search(); store.selectFile(1)
     await store.setLibraryView({})
     assert.equal(store.selectedCount, 1)
     await store.setLibraryView({ conds: [11] })
-    assert.equal(store.selectedCount, 0)
-    store.selectFile(1)
+    assert.equal(store.selectedCount, 1)
     // 标签树里多了一个子标签：展开出来的后代变了，条件本身没变
     tags.tags = [...tags.tags, { id: 33, name: '公路片', parent_id: 31, file_count: 0, created_at: '' }]
     await store.setLibraryView({})
     assert.equal(store.selectedCount, 1)
     assert.deepEqual([...queries.at(-1).tag_groups[0]].sort(), [31, 32, 33])
+    await store.clearLibraryFilters()
+    assert.equal(store.selectedCount, 1)
+    // 另一个取值页是另一个地方
+    await store.setLibraryView({ facetId: 10, valueId: 11 })
+    assert.equal(store.selectedCount, 0)
   })
 
   await test('library wall lists no files and stray values fall back to their wall', async () => {
@@ -1392,7 +1396,7 @@ try {
     assert.equal(tab.library.unsorted, false)
   })
 
-  await test('TASK-055: picking a facet in the unsorted list clears the selection; a bare facet patch leaves it', async () => {
+  await test('TASK-055: picking a facet in the unsorted list keeps the selection; a bare facet patch leaves it', async () => {
     const { store, tab, queries } = setup({ unsorted: true })
     await store.search()
     store.selectFile(2)
@@ -1402,8 +1406,8 @@ try {
     await store.setLibraryView({ unsorted: true, facetId: 10 })
     assert.deepEqual(plain(tab.library), { libraryId: 1, facetId: 10, valueId: null, conds: [], unsorted: true })
     assert.deepEqual(queries.at(-1).missing_facets, [10])
-    // 查询条件变了：选择清掉，回到顶部
-    assert.equal(tab.selectedIds.size, 0); assert.equal(tab.activeId, null)
+    // 筛选条件变了：选择留着，回到顶部
+    assert.deepEqual([...tab.selectedIds], [2]); assert.equal(tab.activeId, 2)
     assert.equal(tab.scrollTop, 0)
     // 未整理清单不带取值与条件，补丁里给了也不要
     await store.setLibraryView({ unsorted: true, facetId: 20, valueId: 21, conds: [40] })
@@ -2918,20 +2922,21 @@ try {
     fileApi.getMediaInfo = async id => ({ file_id: id })
     const { state, stop } = await setupActions('/src/views/DetailPanel.vue')
     try {
-      let submitted
-      fileApi.updateTags = async (id, update) => { submitted = { id, ...update, tag_ids: [...update.tag_ids] } }
+      const submitted = []
+      fileApi.updateTags = async (id, update) => { submitted.push([id, update.mode, [...update.tag_ids]]) }
       // 工作区视角：标签区与弹窗都不列维度、取值
       assert.deepEqual(state.fileTags.value.map(tag => tag.id), [40])
       state.openTagDialog()
       assert.deepEqual(state.dialogTags.value.map(tag => tag.id).sort(byId), [40, 41])
       assert.deepEqual([...state.selectedTagIds.value], [40])
-      // 取消勾选「收藏」后保存：弹窗里看不见的取值原样并回去（接口是整体替换）
+      // 取消勾选「收藏」后保存：只提交去掉的这一个，弹窗里看不见的取值不受影响
       state.selectedTagIds.value = []
       await state.saveTags()
-      assert.deepEqual(submitted, { id: 7, tag_ids: [31], mode: 'replace' })
+      assert.deepEqual(submitted.splice(0), [[7, 'remove', [40]]])
+      assert.deepEqual(store.activeTab.files[0].tag_ids, [31])
 
       // 媒体库视角（媒体信息区「其他标签」打开的同一个弹窗）：维度与取值一律不列，
-      // 取值在媒体信息区按维度添加；保存时文件原有的取值原样并回去（先选中的、后隐藏的）
+      // 取值在媒体信息区按维度添加；没有改动时不提交
       tab.browseMode = 'library'; tab.library = { ...defaultLibraryView(), libraryId: 1 }
       store.activeTab.files[0].tag_ids = [31, 40]
       assert.deepEqual(state.fileTags.value.map(tag => tag.id), [31, 40])
@@ -2940,7 +2945,12 @@ try {
       assert.deepEqual(state.dialogTags.value.map(tag => tag.id).sort(byId), [40, 41])
       assert.deepEqual([...state.selectedTagIds.value], [40])
       await state.saveTags()
-      assert.deepEqual(submitted, { id: 7, tag_ids: [40, 31], mode: 'replace' })
+      assert.deepEqual(submitted, []); assert.deepEqual(store.activeTab.files[0].tag_ids, [31, 40])
+      // 弹窗开着时别处加的标签（手里的清单不知道）不会被保存去掉：只提交差别
+      state.openTagDialog(); state.selectedTagIds.value = [40, 41]
+      fileApi.updateTags = async (id, update) => { submitted.push([id, update.mode, [...update.tag_ids]]); return { success: true, tag_ids: [31, 40, 41, 77] } }
+      await state.saveTags()
+      assert.deepEqual(submitted, [[7, 'add', [41]]])
       await flush()
     } finally { stop(); fileApi.updateTags = previous; fileApi.getMediaInfo = previousMediaInfo }
   })
@@ -2969,15 +2979,14 @@ try {
     fileApi.getMediaInfo = async id => ({ file_id: id })
     const { state, stop } = await setupActions('/src/views/DetailPanel.vue')
     try {
-      let submitted
-      fileApi.updateTags = async (id, update) => { submitted = { id, ...update, tag_ids: [...update.tag_ids] } }
+      const submitted = []
+      fileApi.updateTags = async (id, update) => { submitted.push([id, update.mode, [...update.tag_ids]]) }
       assert.equal(tab.browseMode, 'library')
       state.openTagDialog()
       // 路径分隔符、大小写不影响判断；B 工作区的标签与维度、取值都不列
       assert.deepEqual(state.dialogTags.value.map(tag => tag.id).sort(byId), [40, 41, 60, 62])
       // tagStore 里没有的 id 不算隐藏：照旧留在勾选里，由用户的选择决定
       assert.deepEqual([...state.selectedTagIds.value], [40, 60, 99])
-      assert.deepEqual([...state.hiddenTagIds.value], [31, 61])
       // 媒体信息区的「其他标签」一行与弹窗同一口径：别的工作区的 61 不列，弹窗里能改的才在行里出现
       const meta = await setupActions('/src/components/library/LibraryMetaSection.vue', {
         file: store.activeTab.files[0], library: library.allLibraries[0], selectedCount: 1,
@@ -2987,12 +2996,11 @@ try {
         assert.deepEqual(rowIds, [40, 60])
         const dialogIds = new Set(state.dialogTags.value.map(tag => tag.id))
         assert.equal(rowIds.every(id => dialogIds.has(id)), true)
-        assert.equal(rowIds.some(id => state.hiddenTagIds.value.includes(id)), false)
       } finally { meta.stop() }
-      // 取消「收藏」、勾上「A 的子标签」：没列出的 31、61 原样并回
+      // 取消「收藏」、勾上「A 的子标签」：没列出的 31、61 不受影响
       state.selectedTagIds.value = [60, 99, 62]
       await state.saveTags()
-      assert.deepEqual(submitted, { id: 7, tag_ids: [60, 99, 62, 31, 61], mode: 'replace' })
+      assert.deepEqual(submitted, [[7, 'add', [62]], [7, 'remove', [40]]])
 
       // 工作区视角：tagStore 里本来就只有本工作区与全局的标签，不再按路径筛
       tab.browseMode = 'all'; tab.library = defaultLibraryView()

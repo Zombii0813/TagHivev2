@@ -2116,6 +2116,10 @@ watch(contentSignature, signature => {
 watch(() => fileStore.selectedCount, (count) => {
   if (count === 0) multiSelectMode.value = false
 })
+// 选择被整份换掉（切换标签页）且不止一个：回到多选模式，免得下一次点击把它们清成一个
+watch(() => fileStore.selectedIds, ids => {
+  if (ids.size > 1) multiSelectMode.value = true
+})
 
 async function selectWorkspace() {
   console.log('[BrowserView] selectWorkspace called')
@@ -2145,11 +2149,12 @@ function handleFileClick(fileId: number, event: MouseEvent) {
   const range = event.shiftKey
 
   if (range && fileStore.selectedIds.size > 0) {
-    // Shift 点击：范围选择，进入多选模式
-    const lastSelected = Array.from(fileStore.selectedIds).pop()
-    if (lastSelected) {
-      fileStore.selectRange(lastSelected, fileId)
-    }
+    // Shift 点击：从最后选中的那个起范围选择，进入多选模式。
+    // 选中项可能被筛选挡住、不在列表里：以列出来的为准，一个都没有就只追加点的这个
+    const listed = new Set(fileStore.files.map(file => file.id))
+    const lastSelected = Array.from(fileStore.selectedIds).filter(id => listed.has(id)).pop()
+    if (lastSelected !== undefined) fileStore.selectRange(lastSelected, fileId)
+    else fileStore.selectFile(fileId, true)
     multiSelectMode.value = true
   } else if (multi) {
     // Ctrl/Meta 点击：追加/取消单个，进入多选模式
@@ -2896,12 +2901,12 @@ function handleExplorerDrop(event: DragEvent) {
 function handleFileContextMenu(file: FileSummary, event: MouseEvent) {
   // 关闭其他面板的右键菜单
   window.dispatchEvent(new Event('close-context-menus'))
-  // 若右键文件不在选中集合，先单选该文件
-  if (!fileStore.selectedIds.has(file.id)) {
-    fileStore.selectFile(file.id, false)
-  }
+  // 右键的文件已选中：对全部选中项操作；没选中：先单选它，只对它操作。
+  // 目标不从选择里读回来：正在查询或查询失败时选不上，选择里还是原来那些文件
+  const selected = fileStore.selectedIds.has(file.id)
+  contextMenuTargetIds.value = selected ? Array.from(fileStore.selectedIds) : [file.id]
+  if (!selected) fileStore.selectFile(file.id, false)
   contextMenuTargetFile.value = file
-  contextMenuTargetIds.value = Array.from(fileStore.selectedIds)
   fileContextMenuAnchor.style.left = `${event.clientX}px`
   fileContextMenuAnchor.style.top = `${event.clientY}px`
   fileContextMenuTrigger.value = fileContextMenuAnchor
@@ -3000,7 +3005,8 @@ async function confirmRename() {
       fileStore.renamingFileId = file.id
       await nextTick()
     }
-    await fileApi.rename(file.id, name, { withCover: renameWithCover.value })
+    const renamed = await fileApi.rename(file.id, name, { withCover: renameWithCover.value })
+    if (renamed) fileStore.updateFileRecords([renamed])
     showRenameDialog.value = false
     ElMessage.success('重命名成功')
     await refreshFileList()
@@ -3147,7 +3153,8 @@ async function confirmFileOp() {
     if (fileOpFolderSource.value) {
       // 文件夹整体移动/复制
       if (fileOpMode.value === 'move') {
-        await folderApi.moveFolder(fileOpFolderSource.value, fileOpTargetDir.value, targetWs)
+        const result = await folderApi.moveFolder(fileOpFolderSource.value, fileOpTargetDir.value, targetWs)
+        fileStore.updateFileRecords(result.files)
         ElMessage.success('已移动文件夹')
       } else {
         await folderApi.copyFolder(fileOpFolderSource.value, fileOpTargetDir.value)
@@ -3155,6 +3162,7 @@ async function confirmFileOp() {
       }
     } else if (fileOpMode.value === 'move') {
       const result = await fileApi.move(contextMenuTargetIds.value, fileOpTargetDir.value, targetWs)
+      fileStore.updateFileRecords(result.files)
       ElMessage.success(`已移动 ${result.files.length} 个文件`)
     } else {
       const result = await fileApi.copy(contextMenuTargetIds.value, fileOpTargetDir.value, targetWs)
@@ -3387,7 +3395,9 @@ async function deleteContextMenuFiles() {
   fileContextMenuVisible.value = false
   if (fileStore.activeTab.queryError) return
   const ids = new Set(contextMenuTargetIds.value)
-  const targets = fileStore.files.filter(file => ids.has(file.id))
+  // 被筛选挡住的选中项不在列表里，也要算上
+  const known = new Map([...fileStore.files, ...fileStore.selectedFiles].map(file => [file.id, file]))
+  const targets = [...known.values()].filter(file => ids.has(file.id))
   if (targets.length) emit('delete-selected', targets)
 }
 

@@ -968,6 +968,7 @@ async function confirmDelete() {
   const isRoot = isCtxNodeRoot.value
   try {
     await folderApi.deleteFolder(ws, node.path)
+    fileStore.removeFilesWithin(node.path)
     ElMessage.success(`已删除：${node.name}`)
     if (isRoot) {
       // 删除工作区：从 store 移除，重置本地状态

@@ -264,16 +264,142 @@ try {
     const tags = useTagStore(); tags.tags = [{ id: 1, parent_id: 2 }, { id: 2, parent_id: 1 }]
     assert.deepEqual(tags.getDescendantIds(1), [2])
   })
-  await test('R01: query scope clears selection while paging preserves it', async () => {
+  await test('R01: changing the place clears the selection, changing the filter keeps it', async () => {
     const store = useFileStore(); store.activeTab.workspace = 'A'
     fileApi.search = async () => response('old')
     await store.search(); store.selectFile(1)
     await store.search(); assert.equal(store.selectedIds.has(1), true)
     const pending = deferred(); fileApi.search = () => pending.promise
     store.activeTab.searchText = 'changed'; const changing = store.search()
-    store.selectFile(1); store.selectAll(); assert.equal(store.selectedCount, 0)
+    // 新结果还没到：不接受新的选择，原有的留着
+    store.selectFile(2); store.selectAll(); assert.deepEqual([...store.selectedIds], [1])
     pending.resolve(response('new')); await changing
+    assert.deepEqual([...store.selectedIds], [1]); assert.equal(store.activeId, 1)
+    assert.equal(store.activeFile.name, 'old'); assert.equal(store.hiddenSelectedCount, 1)
+    // 换工作区：清掉
+    store.activeTab.workspace = 'B'; await store.search()
     assert.equal(store.selectedCount, 0); assert.equal(store.activeId, null)
+  })
+  /** 让 fileApi.search 按搜索词、类型、标签从一份可变的文件表里作答 */
+  const serveRows = rows => {
+    fileApi.search = async query => {
+      const files = rows.filter(row => (!query.text || row.name.includes(query.text))
+        && (!query.types || query.types.includes(row.type))
+        && (!query.tags?.length || query.tags.some(id => row.tag_ids.includes(id))))
+        .map(row => ({ ...row, tag_ids: [...row.tag_ids] }))
+      return { files, total: files.length, has_more: false }
+    }
+  }
+  const row = (id, name, type = 'image', tag_ids = []) => ({ id, name, path: `A/${name}`, type, size: 1, tag_ids })
+  await test('UI-07: a selection survives search, type and tag filters, and gathers across them', async () => {
+    const store = useFileStore(), app = useAppStore(); app.workspaces = ['A']; app.activeWorkspace = 'A'
+    const tab = store.activeTab; tab.workspace = 'A'; tab.browseMode = 'all'
+    const rows = [row(1, 'cat.jpg', 'image', [7]), row(2, 'dog.jpg'), row(3, 'cat.mp4', 'video')]
+    serveRows(rows)
+    tab.searchText = 'cat'; await store.search()
+    store.selectFile(1)
+    // 换搜索词：选中的不在结果里，记录留着；再选一个就攒到一起
+    tab.searchText = 'dog'; await store.search()
+    assert.deepEqual(store.files.map(file => file.id), [2])
+    assert.deepEqual(store.selectedFiles.map(file => file.name), ['cat.jpg']); assert.equal(store.hiddenSelectedCount, 1)
+    store.selectFile(2, true)
+    // 同一条件下刷新也不会把被挡住的当成删掉了
+    await store.search(); assert.deepEqual([...store.selectedIds], [1, 2])
+    tab.searchType = 'video'; tab.searchText = ''; await store.search()
+    assert.deepEqual([...store.selectedIds], [1, 2]); assert.equal(store.hiddenSelectedCount, 2)
+    tab.searchType = ''; await store.filterByTags([7]); assert.deepEqual([...store.selectedIds], [1, 2])
+    // 取消全部筛选：都还在，也都列出来了
+    await store.filterByTags([]); assert.deepEqual([...store.selectedIds], [1, 2])
+    assert.equal(store.hiddenSelectedCount, 0); assert.equal(store.activeId, 2)
+
+    // 被挡住期间在应用外删掉：没有筛选、全部列出时才认定不见了
+    tab.searchText = 'dog'; await store.search()
+    rows.splice(0, 1); tab.searchText = ''; await store.search()
+    assert.deepEqual([...store.selectedIds], [2])
+    // 列着的选中项在同一条件下刷新后没了：去掉
+    rows.splice(0, 1); await store.search()
+    assert.equal(store.selectedCount, 0); assert.equal(store.activeId, null)
+  })
+  await test('UI-07: retrying a failed filter does not drop the files it hides', async () => {
+    const store = useFileStore(); const tab = store.activeTab; tab.workspace = 'A'; tab.browseMode = 'all'
+    const rows = [row(1, 'cat.jpg'), row(2, 'dog.jpg')]
+    serveRows(rows); await store.search(); store.selectFile(1)
+    const serve = fileApi.search
+    fileApi.search = async () => { throw new Error('offline') }
+    tab.searchText = 'dog'; await store.search(); assert.match(tab.queryError, /搜索失败/)
+    fileApi.search = serve; await store.search()
+    assert.deepEqual(store.files.map(file => file.id), [2]); assert.deepEqual([...store.selectedIds], [1])
+  })
+  await test('UI-07: clearing a search in a folder keeps files picked from its subfolders; other folders and modes clear', async () => {
+    const store = useFileStore(), app = useAppStore(); app.workspaces = ['A']; app.activeWorkspace = 'A'
+    const tab = store.activeTab; tab.workspace = 'A'; tab.browseMode = 'explorer'
+    serveRows([row(1, 'cat.jpg'), row(2, 'dog.jpg')])
+    // 目录列表只有当前这一层：1 在子目录里
+    folderApi.getContents = async () => ({ files: [row(2, 'dog.jpg')], dirs: [], total: 1, has_more: false })
+    await store.loadFolderContents('A/x')
+    store.selectFile(2)
+    tab.searchText = 'cat'; await store.reloadCurrentView()
+    store.selectFile(1, true)
+    tab.searchText = ''; await store.reloadCurrentView()
+    assert.deepEqual([...store.selectedIds], [2, 1]); assert.equal(store.hiddenSelectedCount, 1)
+    await store.reloadCurrentView(); assert.deepEqual([...store.selectedIds], [2, 1])
+    await store.loadFolderContents('A/y'); assert.equal(store.selectedCount, 0)
+    // 没动筛选、只换浏览模式：照旧清掉
+    await store.loadFolderContents('A'); store.selectFile(2)
+    tab.browseMode = 'all'; await store.search({ root: 'A' }); assert.equal(store.selectedCount, 0)
+  })
+  await test('UI-07: a selected file gone from a long list is dropped once every page is loaded', async () => {
+    const store = useFileStore(), app = useAppStore(); app.workspaces = ['A']; app.activeWorkspace = 'A'
+    const tab = store.activeTab; tab.workspace = 'A'; tab.browseMode = 'all'
+    const rows = Array.from({ length: 1200 }, (_, index) => row(index + 1, `${index + 1}.jpg`))
+    const page = query => {
+      const list = rows.filter(item => !query.text || item.name.includes(query.text)), offset = query.offset ?? 0
+      const files = list.slice(offset, offset + (query.limit ?? 500)).map(item => ({ ...item }))
+      return { files, total: list.length, has_more: offset + files.length < list.length }
+    }
+    fileApi.search = async query => page(query)
+    // 带着搜索词：列出的不是整个范围，只能靠「刷新前列着」认定
+    tab.searchText = '.jpg'; await store.search(); store.selectFile(3); store.selectFile(4, true)
+    rows.splice(2, 1)
+    await store.search(); assert.deepEqual([...store.selectedIds], [3, 4])
+    // 再刷新一次，待核对的还记着
+    await store.search(); await store.loadMore(); assert.deepEqual([...store.selectedIds], [3, 4])
+    await store.loadMore(); assert.equal(tab.hasMore, false); assert.deepEqual([...store.selectedIds], [4])
+
+    // 目录列表同样；中途换了条件就不再追究
+    tab.browseMode = 'tree'; tab.searchText = ''
+    folderApi.getContents = async (path, offset, limit) => page({ offset, limit })
+    await store.loadFolderContents('A'); store.selectFile(4); store.selectFile(5, true)
+    rows.splice(rows.findIndex(item => item.id === 4), 1)
+    await store.loadFolderContents('A'); assert.equal(store.selectedCount, 2)
+    await store.loadMoreFolderContents(); await store.loadMoreFolderContents()
+    assert.equal(tab.hasMore, false); assert.deepEqual([...store.selectedIds], [5])
+  })
+  await test('UI-07: hidden selections follow folder moves, folder deletions and merged tags', async () => {
+    const store = useFileStore(), app = useAppStore(); app.workspaces = ['A']; app.activeWorkspace = 'A'
+    const tab = store.activeTab; tab.workspace = 'A'; tab.browseMode = 'all'
+    const rows = [row(1, 'x/cat.jpg', 'image', [7, 8]), row(2, 'x2/cat.jpg', 'image', [7]), row(3, 'dog.jpg')]
+    serveRows(rows); await store.search(); store.selectAll()
+    tab.searchText = 'dog'; await store.search(); assert.equal(store.hiddenSelectedCount, 2)
+    // 跨工作区移动后接口报回的标签一并回填
+    store.updateFileRecords([{ ...rows[0], path: 'A/y/x/cat.jpg', tag_ids: [7] }])
+    assert.equal(store.selectedFiles[0].path, 'A/y/x/cat.jpg'); assert.deepEqual(store.selectedFiles[0].tag_ids, [7])
+    store.remapMergedTags([[7, 9]]); assert.deepEqual(store.selectedFiles.map(file => file.tag_ids), [[9], [9], []])
+    // 名字只是前缀相同的目录不受影响
+    store.removeFilesWithin('A/x'); assert.equal(store.selectedCount, 3)
+    store.removeFilesWithin('A\\y'); assert.deepEqual([...store.selectedIds], [2, 3]); assert.equal(tab.totalCount, 1)
+  })
+  await test('UI-07: hidden selections follow renames and deletions without upsetting the total', async () => {
+    const store = useFileStore(); const tab = store.activeTab; tab.workspace = 'A'; tab.browseMode = 'all'
+    serveRows([row(1, 'cat.jpg'), row(2, 'dog.jpg')])
+    await store.search(); store.selectFile(1)
+    tab.searchText = 'dog'; await store.search()
+    store.updateFileRecords([row(1, 'kitten.jpg')])
+    assert.equal(store.activeFile.name, 'kitten.jpg'); assert.equal(store.activeFile.path, 'A/kitten.jpg')
+    store.addTagsToFiles([1, 2], [5]); assert.deepEqual(store.activeFile.tag_ids, [5]); assert.deepEqual(store.files[0].tag_ids, [5])
+    assert.equal(store.totalCount, 1)
+    store.removeFile(1); assert.equal(store.selectedCount, 0); assert.equal(store.totalCount, 1)
+    store.removeFile(2); assert.equal(store.totalCount, 0)
   })
   await test('R07: rejected query keeps last results and exposes retry state', async () => {
     const store = useFileStore(); fileApi.search = async () => response('old')
@@ -448,10 +574,10 @@ try {
       assert.match(markup, /aria-label="展开路径"/); assert.match(markup, /aria-label="复制路径"/)
       assert.doesNotMatch(markup, /path-popover-body|收起路径/)
       state.openTagDialog(); state.selectedTagIds.value = [5]
-      let submitted
-      fileApi.updateTags = async (id, update) => { submitted = { id, tags: [...update.tag_ids] } }
+      const submitted = []
+      fileApi.updateTags = async (id, update) => { submitted.push([id, update.mode, [...update.tag_ids]]) }
       await state.saveTags()
-      assert.deepEqual(submitted, { id: 3, tags: [5] })
+      assert.deepEqual(submitted[0], [3, 'add', [5]]); assert.deepEqual(store.selectedFiles[2].tag_ids, [5])
       assert.equal(store.selectedCount, 3); assert.deepEqual(store.files[0].tag_ids, [1])
     } finally { stop(); fileApi.getMediaInfo = previousMediaInfo }
   })
@@ -524,12 +650,12 @@ try {
     const { state, stop } = await setupActions('/src/views/DetailPanel.vue')
     try {
       state.openTagDialog(); state.selectedTagIds.value = [5]
-      const request = deferred(); let submitted
-      fileApi.updateTags = async (id, update) => { submitted = { id, tags: [...update.tag_ids] }; await request.promise }
+      const request = deferred(), submitted = []
+      fileApi.updateTags = async (id, update) => { submitted.push([id, update.mode, [...update.tag_ids]]); await request.promise }
       const saving = state.saveTags()
       store.selectFile(2); state.selectedTagIds.value = [8]; await nextTick()
       request.resolve(); await saving
-      assert.deepEqual(submitted, { id: 1, tags: [5] })
+      assert.deepEqual(submitted, [[1, 'add', [5]], [1, 'remove', [1]]])
       assert.deepEqual(store.files[0].tag_ids, [5]); assert.deepEqual(store.files[1].tag_ids, [2])
     } finally { stop() }
   })
@@ -542,10 +668,12 @@ try {
     try {
       ElMessageBox.confirm = () => confirmation.promise
       let submitted
-      fileApi.updateTags = async (id, update) => { submitted = { id, tags: [...update.tag_ids] } }
+      fileApi.updateTags = async (id, update) => { submitted = { id, ...update } }
       const removing = state.confirmRemoveTag({ id: 1, name: 'one' })
       store.selectFile(2); confirmation.resolve(); await removing
-      assert.deepEqual(submitted, { id: 1, tags: [3] })
+      // 只提交要去掉的这一个：手里的清单过期时不会连带丢掉别的
+      assert.deepEqual(submitted, { id: 1, tag_ids: [1], mode: 'remove' })
+      assert.deepEqual(store.files[0].tag_ids, [3])
       assert.deepEqual(store.files[1].tag_ids, [2])
     } finally { ElMessageBox.confirm = previousConfirm; stop() }
   })
@@ -2543,6 +2671,34 @@ try {
       await showing
       await settle(); await settle()
       assert.equal(scroller.scrollTop, 500)
+    } finally { stop(); await browser.restore() }
+  })
+  await test('UI-07 / CTX: the file menu acts on the file under the pointer, or on the whole selection', async () => {
+    const store = useFileStore(), app = useAppStore(); app.workspaces = ['A']; app.activeWorkspace = 'A'
+    const tab = store.activeTab; tab.workspace = 'A'; tab.browseMode = 'all'
+    serveRows([row(1, 'cat.jpg'), row(2, 'dog.jpg'), row(3, 'dog2.jpg')])
+    await store.search(); store.selectFile(1)
+    tab.searchText = 'dog'; await store.search()
+    const browser = fakeBrowserGlobals()
+    const { state, emitted, stop } = await setupBrowserView()
+    globalThis.window = new EventTarget()
+    const event = { clientX: 0, clientY: 0 }
+    try {
+      // 查询没成功时选不上右键的文件，也不能落到原来的选择上
+      tab.queryError = '搜索失败'
+      state.handleFileContextMenu(store.files[0], event)
+      assert.deepEqual([...state.contextMenuTargetIds.value], [2]); assert.deepEqual([...store.selectedIds], [1])
+      tab.queryError = ''
+      // 右键已选中的：连同被筛选挡住的一起
+      store.selectFile(2, true)
+      state.handleFileContextMenu(store.files[0], event)
+      assert.deepEqual([...state.contextMenuTargetIds.value], [1, 2])
+      await state.deleteContextMenuFiles()
+      assert.deepEqual(emitted.at(-1)[1].map(file => file.id).sort(), [1, 2])
+      // 选择整份换成多个：进入多选模式，下一次点击是追加
+      store.clearSelection(); await nextTick(); assert.equal(state.multiSelectMode.value, false)
+      store.selectedIds = new Set([1, 2]); await nextTick(); assert.equal(state.multiSelectMode.value, true)
+      state.handleFileClick(3, {}); assert.deepEqual([...store.selectedIds], [1, 2, 3])
     } finally { stop(); await browser.restore() }
   })
   await test('UI-07: locate picks the nearest selected file and stays put once one is in view', async () => {

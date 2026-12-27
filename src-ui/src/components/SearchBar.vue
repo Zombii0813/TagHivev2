@@ -86,7 +86,6 @@ function handleInput() {
   // 在输入时就捕获标签页：防抖等待的 300ms 内用户可能切走，
   // 届时再取 activeTabId 会把 A 的搜索结果写进 B
   const tabId = fileStore.activeTabId
-  fileStore.clearSelection(tabId)
   fileStore.invalidateRequests(tabId)
   if (debounceTimer) {
     clearTimeout(debounceTimer)
@@ -104,7 +103,6 @@ onBeforeUnmount(() => { if (debounceTimer) clearTimeout(debounceTimer) })
 // watch 会误判为用户清空而发起一次搜索，覆盖目标标签页刚恢复的数据。
 function handleClear() {
   const tabId = fileStore.activeTabId
-  fileStore.clearSelection(tabId)
   fileStore.invalidateRequests(tabId)
   if (debounceTimer) {
     clearTimeout(debounceTimer)

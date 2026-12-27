@@ -8,6 +8,7 @@ import { ElMessage } from 'element-plus'
 import { fileApi } from '../api/files'
 import { folderApi } from '../api/folders'
 import { writeErrorMessage } from '../api/client'
+import { useFileStore } from '../stores/files'
 import type { ItemDragState } from './dragItems'
 
 /** 从媒体库视角拖出的文件被要求复制时的提示 */
@@ -46,6 +47,7 @@ export async function transferItems(
         ElMessage.success(`已复制 ${r.files.length} 个文件`)
       } else {
         const r = await fileApi.move(drag.fileIds, targetPath, targetWs)
+        useFileStore().updateFileRecords(r.files)
         ElMessage.success(`已移动 ${r.files.length} 个文件`)
       }
       return true
@@ -63,7 +65,8 @@ export async function transferItems(
         await folderApi.copyFolder(drag.folderPath, targetPath)
         ElMessage.success('已复制文件夹')
       } else {
-        await folderApi.moveFolder(drag.folderPath, targetPath, targetWs)
+        const result = await folderApi.moveFolder(drag.folderPath, targetPath, targetWs)
+        useFileStore().updateFileRecords(result.files)
         ElMessage.success('已移动文件夹')
       }
       return true

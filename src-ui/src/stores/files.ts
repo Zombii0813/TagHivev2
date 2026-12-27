@@ -317,23 +317,39 @@ export const useFileStore = defineStore('files', () => {
     return composeLibraryQuery(tab, library)
   }
 
-  /** 查询范围变化立即清除选择；刷新与排序保留当前操作范围。 */
+  /**
+   * 按标签页当前的位置与条件更新查询键，并决定文件选择要不要清掉。
+   *
+   * 换了地方（工作区、目录、媒体库、取值页，或没动筛选而切换浏览模式）清除选择；
+   * 只是筛选条件变了（搜索词、类型、标签、附加条件、未整理）选择留着，不在结果里的
+   * 算作未显示的选中项。刷新与排序不改查询键，也留着。
+   *
+   * @param tab 标签页状态
+   * @param folder 是否按目录列出（只列当前层级）
+   * @returns 查询键是否变了
+   */
   function prepareQuery(tab: TabState, folder = false): boolean {
     const q = composeQuery(tab)
-    const key = JSON.stringify([
-      folder, q.root, q.roots, q.text, q.types, [...(q.tags ?? [])].sort(), q.match_all_tags,
-      // 媒体库：所在的库、每个条件本身、是否在未整理清单。
-      // 条件只取每组的第一个（标签自己），不含展开出来的后代：
-      // 标签树多了个子标签不算换了范围，不应清掉选择
-      tab.browseMode === 'library' ? tab.library.libraryId : null,
+    const library = libraryOf(tab)
+    const scope = JSON.stringify(library
+      ? [library.id, tab.library.valueId, library.roots, library.media_types]
+      : [q.root, q.roots])
+    const filters = JSON.stringify([
+      q.text, q.types, [...(q.tags ?? [])].sort(), !!q.match_all_tags,
+      // 媒体库的条件只取每组的第一个（标签自己），不含展开出来的后代：
+      // 标签树多了个子标签不算换了条件
       q.tag_groups?.map(group => group[0] ?? null),
       q.missing_facets,
     ])
+    const key = JSON.stringify([folder, scope, filters])
     const changed = key !== tab.queryKey
     if (changed) {
-      tab.selectedIds.clear()
-      tab.selectedRecords.clear()
-      tab.activeId = null
+      const [, lastScope, lastFilters] = JSON.parse(tab.queryKey || '[]')
+      if (scope !== lastScope || filters === lastFilters) {
+        tab.selectedIds.clear()
+        tab.selectedRecords.clear()
+        tab.activeId = null
+      }
       // 换了目录或条件：上一层选中的目录卡片不在这里了
       tab.activeDirPath = null
       tab.scrollTop = 0
@@ -464,6 +480,12 @@ export const useFileStore = defineStore('files', () => {
     return !!(tab.searchText || tab.searchType || workspaceTagFilter(tab)?.length)
   }
 
+  /** 列表是否比所在范围窄：带着搜索、类型、标签，或媒体库的附加条件、未整理 */
+  function isNarrowed(tab: TabState): boolean {
+    if (tab.browseMode !== 'library') return hasFilters(tab)
+    return !!(tab.searchText || tab.searchType || tab.library.conds.length || tab.library.unsorted)
+  }
+
   /** 仅保留当前选择，刷新后仍能列出同范围内移出加载页的目标。 */
   function rememberSelection(tab: TabState) {
     const visible = new Map(tab.files.map(file => [file.id, file]))
@@ -471,6 +493,48 @@ export const useFileStore = defineStore('files', () => {
       const file = visible.get(id) ?? tab.selectedRecords.get(id)
       return file ? [[id, file] as const] : []
     }))
+  }
+
+  // 标签页 id → 待核对的选中项：同一条件下刷新前列着、刷新后已加载的部分里没有。
+  // 可能只是被挤到了还没加载的后几页，全部加载完仍没出现才算不见了
+  const missingSelected = new Map<string, Set<number>>()
+
+  /**
+   * 列表全部加载完后，去掉已经不存在的选中项（文件被删、被移走，或不再符合原来的条件）。
+   *
+   * 只是被筛选挡住的选中项要留着，所以只认两种「不见了」：同一条件下刷新前还列着、现在没有了；
+   * 或者列出的就是整个范围，里面却没有它。还有后几页没加载时先记下，加载完再核对。
+   *
+   * @param tab 标签页状态；tab.files 已是新列表
+   * @param listed 同一条件下刷新前的列表，加载下一页时为空数组；条件变了时为 null
+   * @param wholeScope 列表是否就是所在范围的全部文件（没有任何筛选，也不只是当前目录这一层）
+   */
+  function pruneSelection(tab: TabState, listed: FileSummary[] | null, wholeScope: boolean) {
+    const missing = new Set(listed ? missingSelected.get(tab.id) : [])
+    missingSelected.delete(tab.id)
+    if (!tab.selectedIds.size) return
+    listed?.forEach(file => { if (tab.selectedIds.has(file.id)) missing.add(file.id) })
+    const loaded = new Set(tab.files.map(file => file.id))
+    if (tab.hasMore) {
+      const waiting = [...missing].filter(id => !loaded.has(id))
+      if (waiting.length) missingSelected.set(tab.id, new Set(waiting))
+      return
+    }
+    const gone = [...tab.selectedIds].filter(id => !loaded.has(id) && (wholeScope || missing.has(id)))
+    if (!gone.length) return
+    gone.forEach(id => {
+      tab.selectedIds.delete(id)
+      tab.selectedRecords.delete(id)
+    })
+    if (tab.activeId !== null && !tab.selectedIds.has(tab.activeId)) tab.activeId = _firstSelectedId(tab)
+  }
+
+  /** 标签页手里的全部文件记录：已加载的、选中的。改标签与媒体信息时一起改 */
+  function recordsOf(tab: TabState): Set<FileSummary> {
+    return new Set([
+      ...tab.files,
+      ...tab.selectedRecords.values(),
+    ])
   }
 
   function findSelectedRecord(tab: TabState, id: number) {
@@ -695,10 +759,13 @@ export const useFileStore = defineStore('files', () => {
       )
 
       if (!isCurrent(tab, version)) return
+      let listed: FileSummary[] | null = append ? [] : null
       if (append) {
         tab.files.push(...result.files)
       } else {
         rememberSelection(tab)
+        // 上一次查询的条件与这次相同才算刷新（只看 changed 不够：换条件后加载失败再重试时它为假）
+        if (tab.appliedQuery === tab.queryKey) listed = tab.files
         tab.files = result.files
       }
 
@@ -714,11 +781,8 @@ export const useFileStore = defineStore('files', () => {
       tab.hasMore = result.has_more
       tab.loaded = true
       tab.dirty = false
-      if (!tab.hasMore) {
-        const ids = new Set(tab.files.map(f => f.id))
-        tab.selectedIds = new Set([...tab.selectedIds].filter(id => ids.has(id)))
-        if (tab.activeId !== null && !ids.has(tab.activeId)) tab.activeId = _firstSelectedId(tab)
-      }
+      // 目录列表只有当前这一层，搜索时选中的可能在子目录里，不在列表里不代表不见了
+      pruneSelection(tab, listed, false)
       tab.appliedQuery = tab.queryKey
       if (!changed && !append) {
         tab.scrollTop = keepScroll
@@ -870,6 +934,12 @@ export const useFileStore = defineStore('files', () => {
   }
 
   // Actions
+  /**
+   * 按标签页当前的条件跨层级检索文件。
+   *
+   * @param query 并入标签页条件的字段
+   * @param tabId 目标标签页；不传则为当前激活标签页
+   */
   async function search(query?: SearchQuery, tabId?: string) {
     if (tabId && !tabs.value.has(tabId)) return
     const tab = getTab(tabId)
@@ -907,17 +977,16 @@ export const useFileStore = defineStore('files', () => {
       if (!isCurrent(tab, version)) return
 
       rememberSelection(tab)
-      // 条件没变的刷新才谈得上「留在清单里」；换了条件时 prepareQuery 已清掉选择
-      tab.files = changed ? result.files : keepCompletedUnsorted(tab, result.files)
+      // 上一次查询的条件与这次相同才算刷新（只看 changed 不够：换条件后加载失败再重试时它为假）
+      const refreshed = tab.appliedQuery === tab.queryKey
+      const listed = refreshed ? tab.files : null
+      // 条件没变的刷新才谈得上「留在清单里」；换了条件时列着的是另一份清单
+      tab.files = refreshed ? keepCompletedUnsorted(tab, result.files) : result.files
       tab.totalCount = result.total + (unsortedKept.get(tab.id)?.size ?? 0)
       tab.hasMore = result.has_more
       tab.loaded = true
       tab.dirty = false
-      if (!tab.hasMore) {
-        const ids = new Set(tab.files.map(f => f.id))
-        tab.selectedIds = new Set([...tab.selectedIds].filter(id => ids.has(id)))
-        if (tab.activeId !== null && !ids.has(tab.activeId)) tab.activeId = _firstSelectedId(tab)
-      }
+      pruneSelection(tab, listed, !isNarrowed(tab))
       tab.appliedQuery = tab.queryKey
       if (!changed) {
         tab.scrollTop = keepScroll
@@ -950,6 +1019,7 @@ export const useFileStore = defineStore('files', () => {
       if (!isCurrent(tab, version)) return
       tab.files.push(...result.files)
       tab.hasMore = result.has_more
+      if (tab.appliedQuery === tab.queryKey) pruneSelection(tab, [], !isNarrowed(tab))
     } catch (error) {
       if (!isCurrent(tab, version)) return
       tab.queryError = '加载更多失败，请重试'
@@ -2254,13 +2324,9 @@ export const useFileStore = defineStore('files', () => {
   function applyMediaMeta(summary: FileSummary) {
     for (const tab of tabs.value.values()) {
       if (tab.browseMode !== 'library') continue
-      // 同一个文件可能既在已加载列表里、又作为选中项留有一份旧记录，两份都要改
-      const targets = new Set<FileSummary>()
-      const loaded = tab.files.find(file => file.id === summary.id)
-      if (loaded) targets.add(loaded)
-      const kept = tab.selectedRecords.get(summary.id)
-      if (kept) targets.add(kept)
-      targets.forEach(file => {
+      // 同一个文件可能既在已加载列表里、又作为选中项留有一份旧记录，都要改
+      recordsOf(tab).forEach(file => {
+        if (file.id !== summary.id) return
         file.title = summary.title ?? null
         file.year = summary.year ?? null
         file.cover_path = summary.cover_path ?? null
@@ -2270,44 +2336,64 @@ export const useFileStore = defineStore('files', () => {
     }
   }
 
+  /**
+   * 文件改名、移动之后，回填选中项留着的记录。
+   *
+   * 列表重载会换掉列出来的那些；被筛选挡住的选中项不在结果里，不回填的话详情栏一直是旧名字、旧路径。
+   *
+   * @param files 接口返回的文件摘要
+   */
+  function updateFileRecords(files: FileSummary[]) {
+    const fresh = new Map(files.map(file => [file.id, file]))
+    for (const tab of tabs.value.values()) {
+      recordsOf(tab).forEach(record => {
+        const file = fresh.get(record.id)
+        if (!file) return
+        record.name = file.name
+        record.path = file.path
+        record.type = file.type
+        record.size = file.size
+        record.modified_at = file.modified_at
+        // 跨工作区移动会去掉不再适用的标签
+        record.tag_ids = [...file.tag_ids]
+      })
+    }
+  }
+
   // 凡是改了文件与标签关联的回填，末尾都调一次 queueLibraryRefresh：
   // 媒体库的墙、计数与文件清单都由这些关联算出来，关联变了它们就过期了。
 
   function updateFileTags(fileId: number, tagIds: number[]) {
-    for (const tab of tabs.value.values()) {
-      const file = findSelectedRecord(tab, fileId)
-      if (file) {
-        file.tag_ids = tagIds
-      }
-    }
-    queueLibraryRefresh()
+    updateBatchFileTags([fileId], tagIds)
   }
 
   function updateBatchFileTags(fileIds: number[], tagIds: number[]) {
-    fileIds.forEach(fileId => {
-      updateFileTags(fileId, tagIds)
-    })
-  }
-
-  function addTagsToFile(fileId: number, tagIds: number[]) {
+    const idSet = new Set(fileIds)
     for (const tab of tabs.value.values()) {
-      const file = findSelectedRecord(tab, fileId)
-      if (file) {
-        file.tag_ids = Array.from(new Set([...file.tag_ids, ...tagIds]))
-      }
+      recordsOf(tab).forEach(file => {
+        if (idSet.has(file.id)) file.tag_ids = [...tagIds]
+      })
     }
     queueLibraryRefresh()
   }
 
+  function addTagsToFile(fileId: number, tagIds: number[]) {
+    addTagsToFiles([fileId], tagIds)
+  }
+
   function addTagsToFiles(fileIds: number[], tagIds: number[]) {
-    fileIds.forEach(fileId => {
-      addTagsToFile(fileId, tagIds)
-    })
+    const idSet = new Set(fileIds)
+    for (const tab of tabs.value.values()) {
+      recordsOf(tab).forEach(file => {
+        if (idSet.has(file.id)) file.tag_ids = Array.from(new Set([...file.tag_ids, ...tagIds]))
+      })
+    }
+    queueLibraryRefresh()
   }
 
   function removeTagFromAllFiles(tagId: number) {
     for (const tab of tabs.value.values()) {
-      new Set([...tab.files, ...tab.selectedRecords.values()]).forEach(file => {
+      recordsOf(tab).forEach(file => {
         const idx = file.tag_ids.indexOf(tagId)
         if (idx !== -1) {
           file.tag_ids.splice(idx, 1)
@@ -2320,7 +2406,7 @@ export const useFileStore = defineStore('files', () => {
   function removeTagFromFiles(fileIds: number[], tagId: number) {
     const idSet = new Set(fileIds)
     for (const tab of tabs.value.values()) {
-      new Set([...tab.files, ...tab.selectedRecords.values()]).forEach(file => {
+      recordsOf(tab).forEach(file => {
         if (!idSet.has(file.id)) return
         const idx = file.tag_ids.indexOf(tagId)
         if (idx !== -1) {
@@ -2344,7 +2430,7 @@ export const useFileStore = defineStore('files', () => {
     const idSet = new Set(fileIds)
     const drop = new Set(tagIds)
     for (const tab of tabs.value.values()) {
-      new Set([...tab.files, ...tab.selectedRecords.values()]).forEach(file => {
+      recordsOf(tab).forEach(file => {
         if (!idSet.has(file.id) || !file.tag_ids.some(id => drop.has(id))) return
         file.tag_ids = file.tag_ids.filter(id => !drop.has(id))
       })
@@ -2361,7 +2447,7 @@ export const useFileStore = defineStore('files', () => {
   function replaceTagInAllFiles(sourceId: number, targetId: number) {
     const swap = (ids: number[]) => [...new Set(ids.map(id => (id === sourceId ? targetId : id)))]
     for (const tab of tabs.value.values()) {
-      new Set([...tab.files, ...tab.selectedRecords.values()]).forEach(file => {
+      recordsOf(tab).forEach(file => {
         if (file.tag_ids.includes(sourceId)) file.tag_ids = swap(file.tag_ids)
       })
       const view = tab.library
@@ -2379,7 +2465,7 @@ export const useFileStore = defineStore('files', () => {
    * 一批标签并入了别的标签：各标签页的标签过滤条件、媒体库位置的附加条件里
    * 指向它们的 id 改指到并入的目标。
    *
-   * 不改已加载的文件：调用方随后会重载当前标签页，并把其余标签页标记过期。
+   * 手里的文件记录也改过去：调用方随后的重载只换掉列出来的，被筛选挡住的选中项不会更新。
    *
    * @param pairs 每项为 [被并入的标签 id, 并入到的标签 id]
    */
@@ -2388,6 +2474,9 @@ export const useFileStore = defineStore('files', () => {
     const target = new Map(pairs)
     const swap = (ids: number[]) => [...new Set(ids.map(id => target.get(id) ?? id))]
     for (const tab of tabs.value.values()) {
+      recordsOf(tab).forEach(file => {
+        if (file.tag_ids.some(id => target.has(id))) file.tag_ids = swap(file.tag_ids)
+      })
       const tags = tab.searchQuery.tags
       if (tags?.some(id => target.has(id))) tab.searchQuery = { ...tab.searchQuery, tags: swap(tags) }
       const view = tab.library
@@ -2413,7 +2502,7 @@ export const useFileStore = defineStore('files', () => {
     if (!gone.size) return null
     let staleActiveTabId: string | null = null
     for (const tab of tabs.value.values()) {
-      new Set([...tab.files, ...tab.selectedRecords.values()]).forEach(file => {
+      recordsOf(tab).forEach(file => {
         if (file.tag_ids.some(id => gone.has(id))) file.tag_ids = file.tag_ids.filter(id => !gone.has(id))
       })
       const tags = tab.searchQuery.tags
@@ -2438,7 +2527,8 @@ export const useFileStore = defineStore('files', () => {
       if (tab.activeId === fileId) {
         tab.activeId = _firstSelectedId(tab)
       }
-      tab.totalCount--
+      // 只是被筛选挡住的选中项（列表已全部加载却没有它）不在总数里
+      if (index !== -1 || tab.hasMore) tab.totalCount--
     }
   }
 
@@ -2446,6 +2536,19 @@ export const useFileStore = defineStore('files', () => {
     fileIds.forEach(fileId => {
       removeFile(fileId)
     })
+  }
+
+  /**
+   * 目录被删掉之后，把各标签页手里属于它的文件一并去掉，包括被筛选挡住的选中项。
+   *
+   * @param dir 被删除的目录
+   */
+  function removeFilesWithin(dir: string) {
+    const gone = new Set<number>()
+    for (const tab of tabs.value.values()) {
+      recordsOf(tab).forEach(file => { if (isPathWithin(file.path, dir)) gone.add(file.id) })
+    }
+    removeBatchFiles([...gone])
   }
 
   // 扫描状态操作
@@ -2582,6 +2685,7 @@ export const useFileStore = defineStore('files', () => {
     selectExternalFile,
     queueLibraryRefresh,
     applyMediaMeta,
+    updateFileRecords,
     updateFileMediaInfo,
     updateFileTags,
     updateBatchFileTags,
@@ -2595,6 +2699,7 @@ export const useFileStore = defineStore('files', () => {
     purgeDeletedTags,
     removeFile,
     removeBatchFiles,
+    removeFilesWithin,
     startScanning,
     updateScanProgress,
     completeScanning,
