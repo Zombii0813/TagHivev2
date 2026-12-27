@@ -444,7 +444,7 @@ onBeforeUnmount(() => {
   if (typeof document !== 'undefined') document.removeEventListener('pointerdown', handleOutsidePointerDown, true)
 })
 
-/** 点取值的名字：进这个取值的取值页（取值的后代则作为附加条件带上） */
+/** 点取值的名字：进这个取值的取值页（取值的后代则作为附加条件带上）；标签页已固定时开新标签页，标签页上的「返回」回到这一页 */
 function openTag(tag: Tag) {
   void fileStore.applyLibraryTag(tag.id)
 }

@@ -2116,7 +2116,7 @@ watch(contentSignature, signature => {
 watch(() => fileStore.selectedCount, (count) => {
   if (count === 0) multiSelectMode.value = false
 })
-// 选择被整份换掉（切换标签页）且不止一个：回到多选模式，免得下一次点击把它们清成一个
+// 选择被整份换掉（切换标签页、返回上一页）且不止一个：回到多选模式，免得下一次点击把它们清成一个
 watch(() => fileStore.selectedIds, ids => {
   if (ids.size > 1) multiSelectMode.value = true
 })

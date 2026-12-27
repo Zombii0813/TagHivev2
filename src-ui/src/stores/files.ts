@@ -6,7 +6,7 @@ import { folderApi } from '../api/folders'
 import { useTagStore } from './tags'
 import { useAppStore } from './app'
 import { useLibraryStore } from './library'
-import type { BrowseMode, TabPlace, TabState, WorkspaceBrowseMode } from './browserTabs'
+import type { BrowseMode, LibraryBackEntry, TabPlace, TabState, WorkspaceBrowseMode } from './browserTabs'
 import {
   createTab,
   WORKSPACE_BROWSE_MODES,
@@ -19,6 +19,7 @@ import {
   persistTabs,
   toPersisted,
   toWorkspaceBrowseMode,
+  MAX_LIBRARY_BACK,
   MAX_TABS,
 } from './browserTabs'
 import { isItemDragInProgress } from '../utils/dragItems'
@@ -529,11 +530,12 @@ export const useFileStore = defineStore('files', () => {
     if (tab.activeId !== null && !tab.selectedIds.has(tab.activeId)) tab.activeId = _firstSelectedId(tab)
   }
 
-  /** 标签页手里的全部文件记录：已加载的、选中的。改标签与媒体信息时一起改 */
+  /** 标签页手里的全部文件记录：已加载的、选中的、各个可返回页面里选中的。改标签与媒体信息时一起改 */
   function recordsOf(tab: TabState): Set<FileSummary> {
     return new Set([
       ...tab.files,
       ...tab.selectedRecords.values(),
+      ...tab.libraryBack.flatMap(entry => [...entry.selected.values()]),
     ])
   }
 
@@ -939,8 +941,9 @@ export const useFileStore = defineStore('files', () => {
    *
    * @param query 并入标签页条件的字段
    * @param tabId 目标标签页；不传则为当前激活标签页
+   * @param minCount 首批至少取回多少条（返回上一页时按原来的加载深度取）
    */
-  async function search(query?: SearchQuery, tabId?: string) {
+  async function search(query?: SearchQuery, tabId?: string, minCount = 0) {
     if (tabId && !tabs.value.has(tabId)) return
     const tab = getTab(tabId)
 
@@ -952,7 +955,7 @@ export const useFileStore = defineStore('files', () => {
       // 媒体库里算数的是位置上的条件，标签面板的多选过滤不带进来
       if (tab.searchQuery.tags?.length) tab.searchQuery = { ...tab.searchQuery, tags: [] }
       // 库列表或标签树还没到位：先去取，取到后会回到这里
-      if (!libraryReady(tab)) return reloadLibraryView(tab.id)
+      if (!libraryReady(tab)) return reloadLibraryView(tab.id, minCount)
       reconcileLibraryView(tab)
       // 没有文件可列：还没有库，或者停在取值墙上
       if (!libraryOf(tab) || isLibraryWall(tab.library)) return clearLibraryFiles(tab)
@@ -967,7 +970,7 @@ export const useFileStore = defineStore('files', () => {
     tab.childDirs = []
     const changed = prepareQuery(tab)
     const keepScroll = tab.id === activeTabId.value ? scrollHooks?.capture() ?? tab.scrollTop : tab.scrollTop
-    const keepCount = changed ? 500 : Math.max(500, tab.files.length)
+    const keepCount = Math.max(500, minCount, changed ? 0 : tab.files.length)
 
     const version = invalidateRequests(tab.id)
     tab.isLoading = true
@@ -1350,8 +1353,9 @@ export const useFileStore = defineStore('files', () => {
    * 所以后台标签页只标记过期，等切过去时再加载。
    *
    * @param tabId 目标标签页；不传则为当前激活标签页
+   * @param minCount 首批至少取回多少条，见 search
    */
-  async function reloadLibraryView(tabId?: string) {
+  async function reloadLibraryView(tabId?: string, minCount = 0) {
     if (tabId && !tabs.value.has(tabId)) return
     const tab = getTab(tabId)
     if (tab.id !== activeTabId.value) {
@@ -1399,7 +1403,7 @@ export const useFileStore = defineStore('files', () => {
       }
     }
 
-    await search(undefined, tab.id)
+    await search(undefined, tab.id, minCount)
   }
 
   /**
@@ -1451,6 +1455,8 @@ export const useFileStore = defineStore('files', () => {
     const tab = getTab(tabId)
     const diverted = divertPinnedTab({ libraryId }, tab.id)
     if (diverted) return diverted
+    // 换了库（或刚从工作区进来）：之前那个库里的页面不再是「上一页」
+    if (tab.browseMode !== 'library' || tab.library.libraryId !== libraryId) tab.libraryBack = []
     tab.library = { ...defaultLibraryView(), libraryId }
     const library = useLibraryStore().libraryById(libraryId)
     if (library) dropForeignSearchType(tab, library)
@@ -1496,6 +1502,7 @@ export const useFileStore = defineStore('files', () => {
     isSwitchingTab.value = true
     try {
       invalidateRequests(tab.id)
+      tab.libraryBack = []
       tab.workspace = workspace
       tab.isGlobalView = isGlobalView
       // 不能凭「工作区变没变」判断：在媒体库里添加工作区时，监听工作区的 watcher 已先改了
@@ -1614,7 +1621,7 @@ export const useFileStore = defineStore('files', () => {
   }
 
   /**
-   * 媒体库模式下点了一个标签（标签面板、折叠侧栏的标签列表）。
+   * 媒体库模式下点了一个标签（详情栏媒体信息区的维度取值）。
    *
    * 按标签在当前库里的身份分流：
    *   - 维度本身：切到这个维度的取值墙
@@ -1622,6 +1629,7 @@ export const useFileStore = defineStore('files', () => {
    *   - 取值的后代：进所属取值的取值页，并把这个后代作为附加条件（再点一次去掉）
    *   - 其他标签：作为附加条件切换有无；取值墙与未整理清单不带附加条件，
    *     在那里点会先回到「全部」
+   * 取值与它的后代走 jumpToLibraryValue：标签页已固定时开新标签页，并可以返回。
    *
    * @param tagId 标签 id
    * @param tabId 目标标签页；不传则为当前激活标签页
@@ -1638,14 +1646,14 @@ export const useFileStore = defineStore('files', () => {
       return setLibraryView({ facetId: place.facetId, valueId: null, conds: [], unsorted: false }, tab.id)
     }
     if (place && place.valueId === tagId) {
-      return setLibraryView({ facetId: place.facetId, valueId: tagId, conds: [], unsorted: false }, tab.id)
+      return jumpToLibraryValue(tab, { facetId: place.facetId, valueId: tagId, conds: [] })
     }
     if (place) {
       const here = !view.unsorted && view.valueId === place.valueId
       const conds = here && view.conds.includes(tagId)
         ? view.conds.filter(id => id !== tagId)
         : [...(here ? view.conds : []), tagId]
-      return setLibraryView({ facetId: place.facetId, valueId: place.valueId, conds, unsorted: false }, tab.id)
+      return jumpToLibraryValue(tab, { facetId: place.facetId, valueId: place.valueId, conds })
     }
 
     if (view.unsorted || isLibraryWall(view)) {
@@ -1655,6 +1663,130 @@ export const useFileStore = defineStore('files', () => {
       ? view.conds.filter(id => id !== tagId)
       : [...view.conds, tagId]
     return setLibraryView({ conds }, tab.id)
+  }
+
+  /**
+   * 给标签页当前这一页拍快照，返回时照它恢复。
+   *
+   * @param tab 标签页状态
+   * @param fromTabId 返回时要切回的标签页；为空表示在原地恢复
+   * @returns 快照
+   */
+  function snapshotLibraryPage(tab: TabState, fromTabId: string | null): LibraryBackEntry {
+    // 留在未整理清单里的已补全文件，重新查询时不会再列出来，按没列出来的算
+    const kept = unsortedKept.get(tab.id)
+    const loaded = new Set(tab.files.map(file => file.id).filter(id => !kept?.has(id)))
+    const selected = new Map([...tab.selectedIds].flatMap(id => {
+      const file = findSelectedRecord(tab, id)
+      return file ? [[id, file] as const] : []
+    }))
+    return {
+      view: { ...tab.library, conds: [...tab.library.conds] },
+      searchText: tab.searchText,
+      searchType: tab.searchType,
+      scrollTop: tab.id === activeTabId.value ? scrollHooks?.capture() ?? tab.scrollTop : tab.scrollTop,
+      loadedCount: tab.files.length,
+      selected,
+      hiddenIds: new Set([...selected.keys()].filter(id => !loaded.has(id))),
+      activeId: tab.activeId,
+      fromTabId,
+    }
+  }
+
+  /**
+   * 跳到一个取值页，并记下跳转前的页面供返回。
+   *
+   * 取值页要列出这个取值名下的全部文件，不带上一页的搜索词与类型。标签页已固定时不改写它，
+   * 每次都另开一个标签页（已满时只给 tabLimitHits 加一）；已经停在这一页时只刷新。
+   *
+   * @param tab 标签页状态
+   * @param target 要去的维度、取值与附加条件
+   */
+  async function jumpToLibraryValue(tab: TabState, target: Pick<LibraryView, 'facetId' | 'valueId' | 'conds'>) {
+    const view = normalizeLibraryView({ ...target, libraryId: tab.library.libraryId, unsorted: false })
+    if (isSameLibraryView(view, tab.library) && !tab.searchText && !tab.searchType) {
+      return setLibraryView({}, tab.id)
+    }
+    if (tab.pinned) {
+      if (tabOrder.value.length >= MAX_TABS) {
+        tabLimitHits.value++
+        return
+      }
+      await addTab({
+        workspace: tab.workspace,
+        isGlobalView: tab.isGlobalView,
+        currentFolderPath: tab.currentFolderPath,
+        browseMode: 'library',
+        returnMode: tab.returnMode,
+        library: view,
+        libraryBack: [snapshotLibraryPage(tab, tab.id)],
+      })
+      return
+    }
+    tab.libraryBack = [...tab.libraryBack, snapshotLibraryPage(tab, null)].slice(-MAX_LIBRARY_BACK)
+    tab.searchText = ''
+    tab.searchType = ''
+    await setLibraryView(view, tab.id)
+    // 滚动容器还是原来那个，不会自己回到顶部；等待期间又跳走或返回了就不动它
+    if (tab.id === activeTabId.value && isSameLibraryView(tab.library, view)) scrollHooks?.restore(0)
+  }
+
+  /**
+   * 标签页的「返回」会回到哪一页。
+   *
+   * @param tab 标签页状态
+   * @returns 上一页的快照；没有跳转过、或已不在那个库里时为 undefined
+   */
+  function libraryBackOf(tab: TabState): LibraryBackEntry | undefined {
+    const entry = tab.libraryBack[tab.libraryBack.length - 1]
+    return entry && tab.browseMode === 'library' && entry.view.libraryId === tab.library.libraryId ? entry : undefined
+  }
+
+  /**
+   * 「返回」要切回的那个标签页。
+   *
+   * @param entry 上一页的快照
+   * @returns 从固定标签页跳过来、且它还停在这个库里时为那个标签页；否则为 undefined（在原地恢复）
+   */
+  function libraryBackTab(entry: LibraryBackEntry): TabState | undefined {
+    const source = entry.fromTabId ? tabs.value.get(entry.fromTabId) : undefined
+    return source && entry.view.libraryId !== null && isTabAt(source, { libraryId: entry.view.libraryId })
+      ? source : undefined
+  }
+
+  /**
+   * 返回跳到取值页之前的那一页：位置、搜索词、类型、选择与滚动位置都恢复。
+   *
+   * 从固定标签页跳过来的，切回那个标签页，本标签页留着；它已经关掉或去了别处时在原地恢复。
+   */
+  async function goBackLibrary() {
+    const tab = activeTab.value
+    const entry = libraryBackOf(tab)
+    if (!entry) return
+    const source = libraryBackTab(entry)
+    if (source) return switchTab(source.id)
+
+    tab.libraryBack = tab.libraryBack.slice(0, -1)
+    const view = normalizeLibraryView(entry.view)
+    tab.library = view
+    tab.searchText = entry.searchText
+    tab.searchType = entry.searchType
+    await reloadLibraryView(tab.id, entry.loadedCount)
+    // 中途又来了一次刷新时上面那次会提前返回，等它落地
+    await waitTabIdle(tab)
+    // 没加载成、又去了别处，或原来的取值已经不在：选择与滚动位置对不上，不恢复
+    if (!tabs.value.has(tab.id) || tab.dirty || tab.queryError || tab.queryKey !== tab.appliedQuery) return
+    if (!isSameLibraryView(tab.library, view)) return
+    const loaded = new Set(tab.files.map(file => file.id))
+    const selected = [...entry.selected].filter(([id]) => loaded.has(id) || entry.hiddenIds.has(id) || tab.hasMore)
+    tab.selectedRecords = new Map(selected)
+    tab.selectedIds = new Set(selected.map(([id]) => id))
+    tab.activeId = entry.activeId !== null && tab.selectedIds.has(entry.activeId) ? entry.activeId : _firstSelectedId(tab)
+    // 原来列着、这次取回的部分里没有的：等后几页加载完再核对
+    const waiting = selected.map(([id]) => id).filter(id => !loaded.has(id) && !entry.hiddenIds.has(id))
+    if (waiting.length) missingSelected.set(tab.id, new Set(waiting))
+    tab.scrollTop = entry.scrollTop
+    if (tab.id === activeTabId.value) { await nextTick(); scrollHooks?.restore(entry.scrollTop) }
   }
 
   /**
@@ -1982,6 +2114,7 @@ export const useFileStore = defineStore('files', () => {
       searchType: init?.searchType ?? '',
       // 新标签页从当前这个库的「全部」开始（媒体库与工作区无关）
       library: init?.library ?? { ...defaultLibraryView(), libraryId: current.library.libraryId },
+      libraryBack: init?.libraryBack,
     })
     tabs.value.set(tab.id, tab)
     tabOrder.value.push(tab.id)
@@ -2450,14 +2583,14 @@ export const useFileStore = defineStore('files', () => {
       recordsOf(tab).forEach(file => {
         if (file.tag_ids.includes(sourceId)) file.tag_ids = swap(file.tag_ids)
       })
+      const moved = (view: LibraryView) => normalizeLibraryView({
+        ...view,
+        valueId: view.valueId === sourceId ? targetId : view.valueId,
+        conds: swap(view.conds),
+      })
       const view = tab.library
-      if (view.valueId === sourceId || view.conds.includes(sourceId)) {
-        tab.library = normalizeLibraryView({
-          ...view,
-          valueId: view.valueId === sourceId ? targetId : view.valueId,
-          conds: swap(view.conds),
-        })
-      }
+      if (view.valueId === sourceId || view.conds.includes(sourceId)) tab.library = moved(view)
+      tab.libraryBack.forEach(entry => { entry.view = moved(entry.view) })
     }
   }
 
@@ -2483,6 +2616,9 @@ export const useFileStore = defineStore('files', () => {
       if (view.conds.some(id => target.has(id))) {
         tab.library = normalizeLibraryView({ ...view, conds: swap(view.conds) })
       }
+      tab.libraryBack.forEach(entry => {
+        entry.view = normalizeLibraryView({ ...entry.view, conds: swap(entry.view.conds) })
+      })
     }
   }
 
@@ -2518,6 +2654,7 @@ export const useFileStore = defineStore('files', () => {
 
   function removeFile(fileId: number) {
     for (const tab of tabs.value.values()) {
+      tab.libraryBack.forEach(entry => entry.selected.delete(fileId))
       const index = tab.files.findIndex(f => f.id === fileId)
       if (index === -1 && !tab.selectedRecords.has(fileId)) continue
       if (index !== -1) tab.files.splice(index, 1)
@@ -2678,6 +2815,9 @@ export const useFileStore = defineStore('files', () => {
     leaveLibrary,
     revealFileInWorkspace,
     applyLibraryTag,
+    libraryBackOf,
+    libraryBackTab,
+    goBackLibrary,
     stepBackLibraryView,
     leaveLibraryWallForSearch,
     clearLibraryFilters,

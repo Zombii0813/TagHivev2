@@ -202,6 +202,175 @@ try {
     assert.equal(store.selectedCount, 0)
   })
 
+  // ── 跳到取值页与返回（UI-09-06 → UI-04） ──
+
+  await test('UI-04: jumping to a value page can go back to the same position, search, selection and scroll', async () => {
+    const { store, tab, queries } = setup({ conds: [40] })
+    const scrolled = []
+    let top = 0
+    store.registerScrollHooks({ capture: () => top, restore: value => scrolled.push(value) })
+    tab.searchText = '红'; tab.searchType = 'video'
+    await store.search()
+    assert.equal(store.libraryBackOf(tab), undefined)
+    store.selectFile(2); store.selectFile(1, true); top = 640
+
+    await store.applyLibraryTag(31)
+    assert.deepEqual(plain(tab.library), { libraryId: 1, facetId: 30, valueId: 31, conds: [], unsorted: false })
+    // 取值页列出名下全部文件：不带上一页的搜索词与类型
+    assert.equal(tab.searchText, ''); assert.equal(queries.at(-1).text, undefined)
+    assert.equal(store.selectedCount, 0); assert.equal(store.tabList.length, 1)
+    // 从页头看起
+    assert.equal(scrolled.at(-1), 0)
+    // 再跳一次，逐页返回；在这期间改的标签、删的文件，返回后也对得上
+    store.selectFile(1); top = 80
+    await store.applyLibraryTag(11)
+    assert.equal(tab.libraryBack.length, 2)
+    // 点的就是正停着的这一页：不多记一页
+    await store.applyLibraryTag(11); assert.equal(tab.libraryBack.length, 2)
+    await store.goBackLibrary()
+    assert.equal(tab.library.valueId, 31); assert.deepEqual([...tab.selectedIds], [1]); assert.equal(scrolled.at(-1), 80)
+    store.removeFile(2)
+    await store.goBackLibrary()
+    assert.deepEqual(plain(tab.library), { libraryId: 1, facetId: null, valueId: null, conds: [40], unsorted: false })
+    assert.equal(tab.searchText, '红'); assert.equal(queries.at(-1).text, '红')
+    assert.deepEqual([...tab.selectedIds], [1]); assert.equal(tab.activeId, 1)
+    assert.equal(scrolled.at(-1), 640); assert.equal(tab.scrollTop, 640)
+    assert.equal(store.libraryBackOf(tab), undefined)
+    // 没有上一页：什么都不做
+    const count = queries.length
+    await store.goBackLibrary(); assert.equal(queries.length, count)
+    // 不落盘
+    await store.applyLibraryTag(31)
+    assert.equal(fromPersisted(toPersisted(tab)).libraryBack.length, 0)
+  })
+
+  await test('UI-04: going back reloads as deep as before and keeps filtered-out selections', async () => {
+    const { store, tab } = setup()
+    const rows = Array.from({ length: 1200 }, (_, index) => ({ id: index + 1, name: `${index + 1}.mp4`, tag_ids: [31] }))
+    const queries = []
+    fileApi.search = async query => {
+      queries.push(query)
+      const list = rows.filter(row => !query.text || row.name.includes(query.text)).map(row => ({ ...row, tag_ids: [...row.tag_ids] }))
+      const files = list.slice(query.offset ?? 0, (query.offset ?? 0) + (query.limit ?? 500))
+      return { files, total: list.length, has_more: (query.offset ?? 0) + files.length < list.length }
+    }
+    tab.searchText = '7.mp4'; await store.search(); store.selectFile(7)
+    tab.searchText = ''; await store.search(); await store.loadMore()
+    store.selectFile(900, true)
+    tab.searchText = '9'; await store.search()
+    assert.deepEqual([...tab.selectedIds], [7, 900]); assert.equal(store.hiddenSelectedCount, 1)
+    await store.applyLibraryTag(31)
+    // 离开期间改了被挡住的那个文件的标签：返回后是新的
+    store.addTagsToFiles([7], [21]); await flush()
+    await store.goBackLibrary()
+    assert.deepEqual([...tab.selectedIds], [7, 900]); assert.equal(store.hiddenSelectedCount, 1)
+    assert.deepEqual(store.selectedFiles[0].tag_ids, [31, 21])
+
+    tab.searchText = ''; await store.search(); await store.loadMore()
+    assert.equal(tab.files.length, 1000)
+    await store.applyLibraryTag(31); assert.equal(queries.at(-1).limit, 500)
+    await store.goBackLibrary()
+    assert.equal(queries.at(-1).limit, 1000); assert.equal(tab.files.length, 1000)
+  })
+
+  await test('UI-04: a pinned tab opens value pages in new tabs, and going back returns to it', async () => {
+    const { store, tab, tags } = setup({ conds: [40] })
+    tab.searchText = '红'; tab.returnMode = 'explorer'
+    await store.search(); store.selectFile(1)
+    store.setTabPinned(tab.id, true)
+    await store.applyLibraryTag(31)
+    // 固定页原样不动，新标签页停在取值页
+    assert.deepEqual(plain(tab.library), { libraryId: 1, facetId: null, valueId: null, conds: [40], unsorted: false })
+    assert.equal(tab.searchText, '红'); assert.deepEqual([...tab.selectedIds], [1]); assert.equal(tab.libraryBack.length, 0)
+    const opened = store.activeTab
+    assert.notEqual(opened.id, tab.id); assert.equal(store.tabList.length, 2)
+    assert.equal(opened.pinned, false); assert.equal(opened.browseMode, 'library'); assert.equal(opened.returnMode, 'explorer')
+    assert.equal(opened.library.valueId, 31); assert.equal(opened.searchText, ''); assert.equal(opened.loaded, true)
+    // 返回：切回固定页，新标签页留着，还能再返回
+    assert.equal(store.libraryBackTab(store.libraryBackOf(opened)).id, tab.id)
+    await store.goBackLibrary()
+    assert.equal(store.activeTabId, tab.id); assert.deepEqual([...tab.selectedIds], [1]); assert.equal(store.tabList.length, 2)
+    // 每次都另开；固定页已停在这一页上时只刷新
+    await store.applyLibraryTag(31); assert.equal(store.tabList.length, 3)
+    store.setTabPinned(store.activeTabId, true)
+    await store.applyLibraryTag(31); assert.equal(store.tabList.length, 3)
+
+    // 原标签页关掉了：在原地恢复那一页
+    await store.switchTab(opened.id)
+    await store.closeTab(tab.id, true)
+    await store.goBackLibrary()
+    assert.equal(store.activeTabId, opened.id); assert.deepEqual(opened.library.conds, [40])
+    assert.equal(opened.searchText, '红'); assert.deepEqual([...opened.selectedIds], [1])
+    assert.equal(tags.selectedTagIds.size, 0)
+
+    // 标签页已满：只提示上限，不动固定页
+    store.setTabPinned(opened.id, true)
+    while (store.tabList.length < MAX_TABS) {
+      const extra = createTab({ workspace: 'A' }); store.tabs.set(extra.id, extra); store.tabOrder.push(extra.id)
+    }
+    const hits = store.tabLimitHits
+    await store.applyLibraryTag(11)
+    assert.equal(store.tabLimitHits, hits + 1); assert.equal(store.tabList.length, MAX_TABS)
+    assert.deepEqual(opened.library.conds, [40])
+  })
+
+  await test('UI-04: a file completed in the unsorted list stays selected after going back', async () => {
+    const { store, tab } = setup({ unsorted: true })
+    let rows = [{ id: 1, name: '1.mp4', tag_ids: [] }, { id: 2, name: '2.mp4', tag_ids: [] }]
+    fileApi.search = async () => ({ files: rows.map(item => ({ ...item, tag_ids: [...item.tag_ids] })), total: rows.length, has_more: false })
+    await store.search(); store.selectFile(1)
+    // 维度都补全了：服务端不再列它，还选着所以留在清单里
+    rows = rows.slice(1); store.addTagsToFiles([1], [11, 21, 31]); await flush()
+    assert.deepEqual(store.files.map(file => file.id), [1, 2])
+    await store.applyLibraryTag(31); await store.goBackLibrary()
+    assert.equal(tab.library.unsorted, true); assert.deepEqual([...tab.selectedIds], [1])
+    assert.equal(store.selectedFiles.length, 1)
+  })
+
+  await test('UI-04: the back page follows merged values and is gone with its library', async () => {
+    const { store, tab, library, tags } = setup({ facetId: 10, valueId: 11 })
+    library.libraries = [...library.libraries, { ...LIBRARY, id: 2, name: '纪录片' }]
+    await store.search(); store.selectFile(1)
+    await store.applyLibraryTag(31)
+    // 上一页的取值并入了另一个
+    tags.tags = tags.tags.filter(tag => tag.id !== 11); store.replaceTagInAllFiles(11, 12)
+    await store.goBackLibrary(); assert.equal(tab.library.valueId, 12)
+    // 上一页的取值被删了：退回它的维度墙，不带选择
+    store.selectFile(1); await store.applyLibraryTag(31)
+    tags.tags = tags.tags.filter(tag => tag.id !== 12)
+    await store.goBackLibrary()
+    assert.equal(isLibraryWall(tab.library), true); assert.equal(store.selectedCount, 0)
+    // 换到别的库、再换回来：不再有上一页
+    await store.applyLibraryTag(31); assert.ok(store.libraryBackOf(tab))
+    await store.openLibrary(2); assert.equal(store.libraryBackOf(tab), undefined)
+    await store.openLibrary(1); assert.equal(store.libraryBackOf(tab), undefined)
+  })
+
+  await test('UI-04: the back button shows on the current tab only and names its destination', async () => {
+    const { store, tab } = setup()
+    const { default: component } = await server.ssrLoadModule('/src/components/BrowserTabsBar.vue')
+    const render = async () => {
+      const ssrApp = createSSRApp(component).use(getActivePinia()).use(ElementPlus)
+      ssrApp.provide(ID_INJECTION_KEY, { prefix: 1, current: 0 })
+      ssrApp.provide(ZINDEX_INJECTION_KEY, { current: 0 })
+      ssrApp.config.warnHandler = () => {}
+      return renderToString(ssrApp)
+    }
+    await store.search()
+    assert.doesNotMatch(await render(), /tab-back-btn/)
+    await store.applyLibraryTag(31)
+    let markup = await render()
+    assert.equal(markup.match(/tab-back-btn/g).length, 1); assert.match(markup, /aria-label="返回“电影”"/)
+    // 切到别的标签页：不显示
+    await store.addTab({ workspace: 'A', browseMode: 'library' })
+    assert.doesNotMatch(await render(), /tab-back-btn/)
+    // 从固定的标签页跳来：写它的名字
+    store.setTabPinned(tab.id, true); store.renameTab(tab.id, '片库')
+    await store.switchTab(tab.id); await store.applyLibraryTag(11)
+    markup = await render()
+    assert.match(markup, /aria-label="返回“片库”"/)
+  })
+
   await test('library wall lists no files and stray values fall back to their wall', async () => {
     const { store, tab, queries } = setup({ facetId: 30, valueId: 31 })
     await store.search()

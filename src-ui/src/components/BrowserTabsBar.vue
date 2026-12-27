@@ -23,7 +23,7 @@
           @keydown="handleTabKey(tab.id, $event)"
           :class="[
             'tab-item',
-            { active: tab.id === fileStore.activeTabId, 'drop-active': dropHoverTabId === tab.id, pinned: tab.pinned, dragging: sorting?.tabId === tab.id },
+            { active: tab.id === fileStore.activeTabId, 'drop-active': dropHoverTabId === tab.id, pinned: tab.pinned, 'has-back': tab.id === fileStore.activeTabId && !!fileStore.libraryBackOf(tab), dragging: sorting?.tabId === tab.id },
           ]"
           :style="[tabStyle(tab), sortStyle(tab.id)]"
           :title="tabTooltip(tab)"
@@ -38,6 +38,18 @@
           <span v-if="tab.pinned" class="tab-pin" role="img" aria-label="已固定">
             <el-icon :size="9"><PinIcon /></el-icon>
           </span>
+          <!-- 返回：从详情栏的维度取值跳到取值页之后，回到跳转前的那一页；只在当前标签页上出现 -->
+          <el-button
+            v-if="tab.id === fileStore.activeTabId && fileStore.libraryBackOf(tab)"
+            class="tab-back-btn"
+            circle
+            size="small"
+            :title="backLabel(tab)"
+            :aria-label="backLabel(tab)"
+            @click.stop="handleBack"
+          >
+            <el-icon><Back /></el-icon>
+          </el-button>
           <el-icon class="tab-icon"><component :is="tabIcon(tab)" /></el-icon>
           <span class="tab-name">{{ titleOf(tab) }}</span>
           <!-- 固定的标签页不给关闭按钮：先取消固定才能关 -->
@@ -123,7 +135,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Close, EditPen, Plus, Files, Film, Grid, Folder, FolderOpened } from '@element-plus/icons-vue'
+import { Back, Close, EditPen, Plus, Files, Film, Grid, Folder, FolderOpened } from '@element-plus/icons-vue'
 import { useFileStore } from '../stores/files'
 import { useAppStore } from '../stores/app'
 import { useLibraryStore } from '../stores/library'
@@ -149,6 +161,14 @@ function titleOf(tab: TabState): string {
 /** 不看用户起的名字，只按所在位置算的标题 */
 function autoTitleOf(tab: TabState): string {
   return placeTitle(tab, libraryStore.tabTitleOf)
+}
+
+/** 返回按钮的提示：写明回到哪一页 */
+function backLabel(tab: TabState): string {
+  const entry = fileStore.libraryBackOf(tab)
+  if (!entry) return '返回'
+  const source = fileStore.libraryBackTab(entry)
+  return `返回“${source ? titleOf(source) : autoTitleOf({ ...tab, library: entry.view })}”`
 }
 
 /** 按浏览模式取图标，便于在标签页密集时快速区分 */
@@ -336,6 +356,21 @@ async function handleRenameKey(event: KeyboardEvent) {
   // 焦点交还给标签，键盘操作不断档
   await nextTick()
   tabElement(tabId)?.focus({ preventScroll: true })
+}
+
+/**
+ * 返回上一页。按钮随之消失时，把它持有的焦点交给当前标签页，键盘操作不断档。
+ *
+ * @param event 点击事件（键盘触发的也是）
+ */
+async function handleBack(event: MouseEvent) {
+  const button = event.currentTarget as HTMLElement | null
+  const focused = !!button && document.activeElement === button
+  await fileStore.goBackLibrary()
+  await nextTick()
+  if (focused && !button.isConnected && document.activeElement === document.body) {
+    tabElement(fileStore.activeTabId)?.focus({ preventScroll: true })
+  }
 }
 
 function tabElement(tabId: string): HTMLElement | null {
@@ -777,6 +812,11 @@ watch(
   color: var(--tab-text-active) !important;
 }
 
+/* 多一个返回按钮：最窄时也给标题留出位置 */
+.tab-item.has-back:not(.tab-enter-from):not(.tab-leave-to) {
+  min-width: 124px;
+}
+
 /* 拖拽悬停时的待切换提示，由 Phase 4 的悬停切换逻辑加上 */
 .tab-item.drop-active .tab-shape {
   outline: 2px dashed var(--color-accent);
@@ -813,6 +853,7 @@ watch(
   user-select: text;
 }
 
+.tab-back-btn,
 .tab-close-btn {
   flex-shrink: 0;
   width: 18px !important;
@@ -826,11 +867,19 @@ watch(
   font-size: 10px !important;
 }
 
+/* 返回按钮只在当前标签页上，出现时就一直看得见 */
+.tab-back-btn {
+  color: var(--tab-text-active) !important;
+  opacity: 0.85;
+  font-size: 13px !important;
+}
+
 .tab-item:hover .tab-close-btn,
 .tab-item.active .tab-close-btn {
   opacity: 0.75;
 }
 
+.tab-back-btn:hover,
 .tab-close-btn:hover {
   opacity: 1 !important;
   background: rgba(0, 0, 0, 0.12) !important;

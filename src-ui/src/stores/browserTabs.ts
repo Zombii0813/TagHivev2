@@ -96,6 +96,31 @@ export function isTagLitInLibrary(view: LibraryView, tagId: number): boolean {
 }
 
 /**
+ * 在媒体库里跳到取值页之前那一页的快照，供标签页上的「返回」恢复。
+ *
+ * 只在内存里，不落盘：重启后没有可返回的页面。
+ */
+export interface LibraryBackEntry {
+  /** 跳转前的位置 */
+  view: LibraryView
+  searchText: string
+  searchType: string
+  scrollTop: number
+  /** 跳转前已加载的条数：返回时至少取回这么多，滚动位置才落得回去 */
+  loadedCount: number
+  /** 跳转前选中的文件，按选中的先后 */
+  selected: Map<number, FileSummary>
+  /** 选中项里当时没列出来的（被筛选挡住，或在没加载的后几页）：返回后列表里没有它们也照样保留 */
+  hiddenIds: Set<number>
+  activeId: number | null
+  /** 从固定的标签页跳过来时那个标签页的 id：返回时切回它；为空时在原地恢复 */
+  fromTabId: string | null
+}
+
+/** 每个标签页最多记住多少次跳转 */
+export const MAX_LIBRARY_BACK = 20
+
+/**
  * 单个浏览标签页的完整状态。
  *
  * 字段分两类：
@@ -149,6 +174,8 @@ export interface TabState {
   searchType: string
   /** 媒体库模式下的位置（哪个库、哪个维度、哪个取值、附加条件）；其余模式下保留但不生效 */
   library: LibraryView
+  /** 媒体库里跳到取值页之前的各页，最后一项是上一页；不落盘 */
+  libraryBack: LibraryBackEntry[]
 
   // ── 视图杂项 ──
   /** 全局视图下当前高亮的工作区 */
@@ -264,6 +291,7 @@ export function createTab(
     searchText: init.searchText ?? '',
     searchType: init.searchType ?? '',
     library: init.library ?? defaultLibraryView(),
+    libraryBack: init.libraryBack ?? [],
     activeMultiTreeWorkspace: init.activeMultiTreeWorkspace ?? '',
     scrollTop: init.scrollTop ?? 0,
     explorerScrollByPath: init.explorerScrollByPath ?? {},
