@@ -5,10 +5,12 @@ from __future__ import annotations
 from ..utils.file_names import validate_name
 
 from ..utils.paths import path_prefix, path_range_prefix, is_within, normalized_path
-from ..utils.ignore import should_ignore
+from ..utils.ignore import PACK_SUFFIX, should_ignore
 
 import errno
+import json
 import os
+from collections import defaultdict
 import time
 from pathlib import Path
 import shutil
@@ -24,7 +26,7 @@ from sqlalchemy import delete, select
 from ..db import get_session, Repo
 from ..db.repo import COVER_MODE_FILE_TYPES, _ascii_lower
 from ..utils.file_types import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
-from ..db.models import File, Tag, FileTag, MediaLibraryFacet
+from ..db.models import File, Tag, FileTag, MediaLibraryFacet, TagOrder
 from ..db.session import NATURAL_COLLATION, natural_sort_key
 from ..db.sorting import file_order
 from ..core.search import SearchQuery
@@ -74,15 +76,7 @@ from .models import (
     FileBatchResultDTO,
     FolderMoveRequestDTO,
     FolderCopyRequestDTO,
-    TagExportRequestDTO,
-    TagExportResultDTO,
-    ImportPreviewRequestDTO,
-    ExportedTagDTO,
-    FileMatchEntryDTO,
-    ImportPreviewDTO,
-    ImportRelocateRequestDTO,
-    ImportCommitRequestDTO,
-    ImportSummaryDTO,
+    TagOrderDTO,
 )
 
 router = APIRouter(prefix="/api")
@@ -138,7 +132,6 @@ def _ensure_path_within_root(path: Path, root: Path) -> None:
 
 def _parse_roots(value: str) -> list[str]:
     """解析显式工作区范围，空数组表示无可见工作区。"""
-    import json
     try:
         roots = json.loads(value)
         if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
@@ -864,7 +857,7 @@ def delete_file(
                 removed_ids.append(image_id)
 
     # 删除数据库记录（视频与连带删除的封面同一次提交）
-    repo.delete_files(removed_ids)
+    repo.delete_files(removed_ids, by_user=True)
     repo.session.commit()
     # 文件数量变化，失效 folder_tree 缓存
     from ..core.query_cache import get_query_cache
@@ -1168,6 +1161,37 @@ def list_tags(
             tag._file_count = counts.get(tag.id, 0)
     # 使用动态属性 _file_count（由 list_tags 方法设置）
     return [_to_tag_dto(tag, getattr(tag, '_file_count', 0)) for tag in tags]
+
+
+def _order_scope(root: str | None) -> str:
+    """标签顺序按哪一份存：每个工作区一份，全局视图与媒体库共用空串那份。"""
+    return Path(root).as_posix() if root else ""
+
+
+@router.get("/tags/order", response_model=TagOrderDTO)
+@threaded
+def get_tag_order(root: str | None = None, repo: Repo = Depends(get_repo)):
+    """取手工排好的标签顺序，没有排过时 tag_ids 为 null"""
+    row = repo.session.get(TagOrder, _order_scope(root))
+    if row is None:
+        return TagOrderDTO(root=root)
+    # 同一个文件夹有两份（复制过，或换过盘符）时，两份里的标签 uid 相同：都要列出来
+    ids: dict[str, list[int]] = defaultdict(list)
+    for tag in repo.list_tags(root=root):
+        ids[tag.uid].append(int(tag.id))
+    uids = dict.fromkeys(json.loads(row.tag_uids))
+    return TagOrderDTO(root=root, tag_ids=[tag_id for uid in uids for tag_id in ids.get(uid, ())])
+
+
+@router.put("/tags/order")
+@threaded
+def set_tag_order(payload: TagOrderDTO, repo: Repo = Depends(get_repo)):
+    """保存手工排好的标签顺序；普通标签的顺序随工作区的标签数据一起保存"""
+    uids = {int(tag.id): tag.uid for tag in repo.list_tags(root=payload.root)}
+    ordered = list(dict.fromkeys(uids[tag_id] for tag_id in payload.tag_ids or () if tag_id in uids))
+    repo.session.merge(TagOrder(workspace=_order_scope(payload.root), tag_uids=json.dumps(ordered)))
+    repo.session.commit()
+    return {"success": True}
 
 
 @router.post("/tags", response_model=TagDTO)
@@ -1585,7 +1609,7 @@ def get_facet_issues(repo: Repo = Depends(get_repo)):
 def tidy_facets(repo: Repo = Depends(get_repo)):
     """一次性整理不合浏览维度规则的历史数据（不可撤销）
 
-    两条规则，与导入标签包时一致：
+    两条规则：
 
     - 直接挂在维度上的文件关联：移除。
     - 取值下面的子标签（含更深的）：并入所属取值，文件关联改挂到取值上并去重，
@@ -1721,6 +1745,8 @@ def _build_folder_tree(root_path: str, repo: Repo) -> tuple[List[FolderNodeDTO],
 
         direct_file_count = 0
         for file_name in file_names:
+            if file_name.endswith(PACK_SUFFIX):
+                continue
             try:
                 if (current_path / file_name).is_file():
                     direct_file_count += 1
@@ -2088,7 +2114,7 @@ def delete_folder(
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"移至回收站失败，索引已保留: {exc}") from exc
     if file_ids:
-        repo.delete_files(file_ids)
+        repo.delete_files(file_ids, by_user=True)
     # 落在被删目录里的媒体库范围目录一并去掉（媒体库本身保留），与索引清理同一次提交
     changed_libraries = repo.drop_library_roots_within(folder_path)
     repo.session.commit()
@@ -2332,7 +2358,7 @@ def copy_folder(
         # 物理复制整棵目录
         try:
             changes.append((None, dest_path))
-            shutil.copytree(str(source_path), str(dest_path))
+            shutil.copytree(str(source_path), str(dest_path), ignore=shutil.ignore_patterns(f"*{PACK_SUFFIX}"))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to copy folder: {exc}") from exc
 
@@ -2365,344 +2391,3 @@ def health_check():
     from ..security import INSTANCE_ID
     from ..version import get_app_version
     return {"status": "ok", "version": get_app_version(), "instance_id": INSTANCE_ID}
-
-
-# ========== 标签导入导出 ==========
-
-from ..services.pack_images import PackFile
-from ..services.tag_transfer import (
-    ExportPayload,
-    ImportPlan,
-    ThpackFormatError,
-    commit_import,
-    export_workspace,
-    facet_tree_depths,
-    import_scope,
-    match_files,
-    order_tags_parent_first,
-    parse_thpack,
-    save_pack_images,
-    TAG_CONFLICT_SKIP,
-)
-from ..services.import_session import get_import_store
-
-
-def _entry_to_dto(entry) -> FileMatchEntryDTO:
-    """将 FileMatchEntry 序列化为 DTO"""
-    ef = entry.exported
-    return FileMatchEntryDTO(
-        rel_path=ef.rel_path,
-        name=ef.name,
-        size=ef.size,
-        mtime=ef.mtime,
-        tag_export_ids=list(ef.tag_export_ids),
-        candidate_file_ids=list(entry.candidates),
-        thumbnail=ef.thumbnail,
-    )
-
-
-def _becomes_facet(repo: Repo, existing: Tag | None, facet_kind: str | None) -> bool:
-    """推算一个顶级标签导入后是不是维度（与 commit_import 复用或新建时的处理一致）。
-
-    Args:
-        repo: 数据访问层
-        existing: 同级同名的本地标签，没有时为 None（导入会新建）
-        facet_kind: 包里这个标签的维度类型
-
-    Returns:
-        导入后是维度时为 True
-    """
-    if existing is not None:
-        if existing.facet_kind:
-            return True
-        if not facet_kind:
-            return False
-        try:
-            repo.check_facet_candidate(existing)
-        except ValueError:
-            return False
-        return True
-    return bool(facet_kind)
-
-
-def _build_preview_dto(token: str, payload: ExportPayload, target_workspace: str, repo: Repo, match_result) -> ImportPreviewDTO:
-    """构建预览 DTO，并标注与目标 workspace 中现有标签的同级同名冲突
-
-    标签名只在同一父标签下唯一，所以冲突按「从根到叶的路径」判断：顶级标签
-    与现有的顶级标签比；子标签只有在它的父标签对上了现有标签时，才在那个
-    父标签下找同名者，否则它会随新建的父标签一起新建，不算冲突。
-
-    维度下只能有一层：与 commit_import 的规则一致，父标签导入后是取值的标签
-    （以及更深的）并入那个取值，标成 merged_into_value，不算冲突。按默认的
-    「复用」裁决推算谁是维度：包里带 facet_kind 的顶级标签新建时是维度，复用
-    本地标签时看本地是不是维度、或满足约束能补成维度。
-
-    Args:
-        token: 导入会话令牌
-        payload: 解析后的标签包
-        target_workspace: 目标工作区路径
-        repo: 数据访问层
-        match_result: 文件匹配结果
-
-    Returns:
-        导入预览 DTO，tags 保持标签包里的原顺序
-    """
-    workspace_posix = Path(target_workspace).as_posix()
-    # 维度树（根带 facet_kind）导入后是全局标签，在全局作用域里比对
-    depths = facet_tree_depths(payload.tags)
-    resolved: dict[str, Tag | None] = {}
-    # 导入后的身份：facet（维度）、value（取值）、merged（并入取值）；普通标签没有键
-    roles: dict[str, str] = {}
-    for et in order_tags_parent_first(payload.tags):
-        scope = import_scope(et, depths, workspace_posix)
-        parent_role = roles.get(et.parent_export_id) if et.parent_export_id else None
-        if parent_role in ("value", "merged"):
-            roles[et.export_id] = "merged"
-            resolved[et.export_id] = None
-            continue
-        if et.parent_export_id and et.parent_export_id in resolved:
-            parent = resolved[et.parent_export_id]
-            existing = repo.get_sibling_tag(et.name, scope, int(parent.id)) if parent is not None else None
-            if parent_role == "facet":
-                roles[et.export_id] = "value"
-        else:
-            # 父标签不在包里的，导入时落在顶级
-            existing = repo.get_sibling_tag(et.name, scope, None)
-            if _becomes_facet(repo, existing, et.facet_kind):
-                roles[et.export_id] = "facet"
-        resolved[et.export_id] = existing
-
-    tag_dtos: list[ExportedTagDTO] = []
-    for et in payload.tags:
-        existing = resolved.get(et.export_id)
-        tag_dtos.append(
-            ExportedTagDTO(
-                export_id=et.export_id,
-                name=et.name,
-                color=et.color,
-                icon=et.icon,
-                description=et.description,
-                parent_export_id=et.parent_export_id,
-                facet_kind=et.facet_kind,
-                facet_multi=et.facet_multi,
-                conflict=existing is not None,
-                existing_tag_id=int(existing.id) if existing is not None else None,
-                merged_into_value=roles.get(et.export_id) == "merged",
-            )
-        )
-
-    return ImportPreviewDTO(
-        token=token,
-        schema_version=payload.schema_version,
-        exported_at=payload.exported_at,
-        source_workspace=payload.source_workspace,
-        target_workspace=workspace_posix,
-        tags=tag_dtos,
-        unique=[_entry_to_dto(e) for e in match_result.unique],
-        multiple=[_entry_to_dto(e) for e in match_result.multiple],
-        unmatched=[_entry_to_dto(e) for e in match_result.unmatched],
-    )
-
-
-def validate_save_target(raw: str) -> Path:
-    """校验保存对话框给出的目标路径。
-
-    Args:
-        raw: 请求里的目标路径
-
-    Returns:
-        目标路径
-
-    Raises:
-        HTTPException: 不是绝对路径、父目录不存在或目标是目录（400）
-    """
-    value = (raw or "").strip()
-    if not value:
-        raise HTTPException(status_code=400, detail="没有指定保存位置")
-    target = Path(value)
-    if not target.is_absolute():
-        raise HTTPException(status_code=400, detail="保存位置必须是绝对路径")
-    if not target.parent.is_dir():
-        raise HTTPException(status_code=400, detail="保存位置所在的目录不存在")
-    if target.is_dir():
-        raise HTTPException(status_code=400, detail="保存位置是一个目录")
-    return target
-
-
-@router.post("/tags/export", response_model=TagExportResultDTO)
-@threaded
-def export_tags(
-    payload: TagExportRequestDTO,
-    repo: Repo = Depends(get_repo),
-):
-    """把指定 workspace 的标签树、文件标记关联、媒体库与各处的封面、照片导出成标签包"""
-    if not payload.workspace:
-        raise HTTPException(status_code=400, detail="workspace 不能为空")
-    target = validate_save_target(payload.target)
-    try:
-        summary = export_workspace(
-            repo,
-            payload.workspace,
-            target,
-            payload.tag_ids,
-            include_thumbnails=payload.include_thumbnails,
-            tag_order=payload.tag_order,
-        )
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"标签包写入失败：{exc.strerror or exc}") from exc
-    return TagExportResultDTO(path=str(target), images=summary.images, images_failed=summary.images_failed)
-
-
-@router.post("/tags/import/preview", response_model=ImportPreviewDTO)
-@threaded
-def import_preview(
-    request: ImportPreviewRequestDTO,
-    repo: Repo = Depends(get_repo),
-):
-    """解析本机的 .thpack 并返回预览（标签冲突 + 文件匹配三类清单）"""
-    if not request.workspace:
-        raise HTTPException(status_code=400, detail="workspace 不能为空")
-    path = Path(request.path)
-    if not path.is_absolute():
-        raise HTTPException(status_code=400, detail="标签包路径必须是绝对路径")
-    try:
-        pack = PackFile.of(path)
-        with open(path, "rb") as source:
-            payload = parse_thpack(source)
-        # 父子关系有环的包在预览阶段就拒绝，不留下无法提交的导入会话
-        order_tags_parent_first(payload.tags)
-    except ThpackFormatError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=f"标签包读取失败：{exc.strerror or exc}") from exc
-
-    match_result = match_files(repo, payload, request.workspace)
-    token = get_import_store().create(payload, match_result, pack, request.workspace)
-    return _build_preview_dto(token, payload, request.workspace, repo, match_result)
-
-
-@router.post("/tags/import/relocate", response_model=ImportPreviewDTO)
-@threaded
-def import_relocate(
-    request: ImportRelocateRequestDTO,
-    repo: Repo = Depends(get_repo),
-):
-    """对未匹配项进行重定位
-
-    - mode='manual': 将 rel_path 锁定到指定的本地 file_id
-    - mode='skip_all': 清空未匹配列表（视为全部跳过）
-    """
-    store = get_import_store()
-    entry = store.get(request.token)
-    if entry is None:
-        raise HTTPException(status_code=404, detail="导入会话已失效，请重新导入")
-
-    match = entry.match
-
-    if request.mode == "manual":
-        if not request.rel_path or request.file_id is None:
-            raise HTTPException(status_code=400, detail="manual 模式需要 rel_path 与 file_id")
-        target = next(
-            (e for e in match.unmatched if e.exported.rel_path == request.rel_path),
-            None,
-        )
-        if target is None:
-            raise HTTPException(status_code=404, detail="该未匹配条目不存在")
-        target.candidates = [int(request.file_id)]
-        match.unmatched.remove(target)
-        match.unique.append(target)
-    elif request.mode == "skip_all":
-        match.unmatched = []
-    else:
-        raise HTTPException(status_code=400, detail=f"未知的 mode: {request.mode}")
-
-    store.update_match(request.token, match)
-    return _build_preview_dto(
-        request.token, entry.payload, entry.target_workspace, repo, match
-    )
-
-
-@router.post("/tags/import/commit", response_model=ImportSummaryDTO)
-@threaded
-def import_commit(
-    request: ImportCommitRequestDTO,
-    repo: Repo = Depends(get_repo),
-):
-    """按用户裁决执行导入：单事务写入标签、文件标签关联、媒体信息、媒体库与封面"""
-    store = get_import_store()
-    entry, state = store.claim(request.token)
-    if state == "busy":
-        raise HTTPException(status_code=409, detail="这次导入正在提交，请等待完成")
-    if entry is None:
-        raise HTTPException(status_code=404, detail="导入会话已失效，请重新导入")
-    try:
-        summary = _commit_claimed_import(request, entry, repo)
-    except BaseException:
-        # 提交失败时放回会话，用户可以改正裁决后重试
-        store.release(request.token)
-        raise
-    store.discard(request.token)
-    repo.invalidate_tags_cache()
-
-    return ImportSummaryDTO(
-        tags_created=summary.tags_created,
-        tags_reused=summary.tags_reused,
-        files_linked=summary.files_linked,
-        files_skipped=summary.files_skipped,
-        libraries_created=summary.libraries_created,
-        meta_written=summary.meta_written,
-        facet_links_dropped=summary.facet_links_dropped,
-        single_value_skipped=summary.single_value_skipped,
-        covers_written=summary.covers_written,
-        stills_written=summary.stills_written,
-        images_failed=summary.images_failed,
-    )
-
-
-def _commit_claimed_import(request: ImportCommitRequestDTO, entry, repo: Repo):
-    """按用户裁决把已占用的导入会话写入数据库（单事务）。
-
-    Args:
-        request: 提交请求，含标签与文件的裁决。
-        entry: 已由 ImportSessionStore.claim 占用的会话。
-        repo: 数据访问层。
-
-    Returns:
-        commit_import 的统计结果。
-
-    Raises:
-        HTTPException: 裁决不合法或标签包已不可用（400），图片写入失败（500）。
-    """
-    plan = ImportPlan(workspace=entry.target_workspace)
-    for td in request.tag_decisions:
-        plan.tag_strategy[td.export_id] = td.strategy
-        if td.strategy == "rename" and td.new_name:
-            plan.rename_map[td.export_id] = td.new_name
-    for fd in request.file_decisions:
-        plan.file_decisions[fd.rel_path] = list(fd.file_ids)
-
-    # 对预览中已自动归类为「唯一命中」但用户未在 file_decisions 显式裁决的，
-    # 默认视为关联（用户在 UI 中通常不会逐条点 unique 项）。
-    user_decided = set(plan.file_decisions.keys())
-    for e in entry.match.unique:
-        if e.exported.rel_path not in user_decided:
-            plan.file_decisions[e.exported.rel_path] = list(e.candidates)
-
-    try:
-        # 先存图片再写库：图多时要一阵子，不能一直占着写锁
-        images = save_pack_images(entry.pack, entry.payload, plan)
-    except ThpackFormatError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"图片写入失败：{exc.strerror or exc}") from exc
-
-    try:
-        summary = commit_import(repo, entry.payload, plan, images)
-        repo.session.commit()
-    except ValueError as exc:
-        repo.session.rollback()
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception:
-        repo.session.rollback()
-        raise
-    return summary

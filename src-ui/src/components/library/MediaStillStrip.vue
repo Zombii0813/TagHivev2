@@ -472,7 +472,7 @@ watch(addOpen, open => {
 
 onBeforeUnmount(() => {
   if (typeof document !== 'undefined') document.removeEventListener('paste', handlePaste)
-  window.removeEventListener('taghive:tags-imported', loadStills)
+  window.removeEventListener('taghive:pack-loaded', loadStills)
 })
 
 // ── 大图查看器 ──
@@ -596,8 +596,8 @@ async function removeStill(still: MediaStill): Promise<boolean> {
 
 onMounted(() => {
   void loadStills()
-  // 导入标签包可能给正在看的文件补上照片
-  window.addEventListener('taghive:tags-imported', loadStills)
+  // 读入工作区里的标签数据，可能给正在看的文件补上照片
+  window.addEventListener('taghive:pack-loaded', loadStills)
 })
 </script>
 

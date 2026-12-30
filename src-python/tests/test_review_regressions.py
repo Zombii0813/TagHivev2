@@ -318,18 +318,6 @@ async def test_f11_delete_folder_cannot_purge_similar_sibling(repo, tmp_path, mo
     assert Path(outside.path).exists()
 
 
-def test_f06_import_rejects_cycle_before_writing(repo):
-    """标签包中的循环父关系在任何写入发生前被拒绝。"""
-    from app.services.tag_transfer import ExportPayload, ExportedTag, ImportPlan, ThpackFormatError, commit_import
-    payload = ExportPayload(2, "", "A", (
-        ExportedTag("a", "a", None, None, None, "b"),
-        ExportedTag("b", "b", None, None, None, "a"),
-    ), ())
-    with pytest.raises(ThpackFormatError):
-        commit_import(repo, payload, ImportPlan(workspace="A"))
-    assert repo.list_tags() == []
-
-
 @pytest.mark.parametrize("generator_name", ["sync", "async"])
 def test_f13_same_path_replacement_changes_thumbnail(tmp_path, generator_name):
     """同路径红图替换蓝图后，两套缩略图生成器都返回新内容。"""

@@ -14,9 +14,6 @@ declare module 'axios' {
  */
 export const DELETE_TIMEOUT_MS = 10 * 60 * 1000
 
-/** 标签包导出、导入的超时：封面和照片随包走，图多时要写几个 GB。 */
-export const PACK_TIMEOUT_MS = 60 * 60 * 1000
-
 // 没有响应时可以安全重发的请求方法：重复执行不会改变结果
 const IDEMPOTENT_METHODS = new Set(['get', 'head', 'options'])
 
@@ -43,7 +40,7 @@ export function shouldRetry(error: RetryCandidate): boolean {
 /**
  * 写操作失败时给用户看的说明。
  *
- * 优先用后端的 detail（例如「这次导入正在提交，请等待完成」）。没有响应时写请求
+ * 优先用后端的 detail。没有响应时写请求
  * 不会被重发，但后端可能仍在执行，要提醒用户先刷新确认，不要重复操作。
  *
  * @param error axios 抛出的错误

@@ -43,7 +43,6 @@ import { computed } from 'vue'
 import {
   FolderAdd,
   Refresh,
-  Download,
   Setting,
   Document,
   Search,
@@ -78,9 +77,6 @@ const menus = computed<MenuGroup[]>(() => [
     items: [
       { label: '添加工作区', command: 'file:add-workspace', icon: FolderAdd },
       { label: '重新扫描当前工作区', command: 'file:rescan', icon: Refresh },
-      { divided: true, label: '导入 / 导出' },
-      { label: '导入标签包…', command: 'file:import-tags', icon: Download },
-      { label: '导出标签包…', command: 'file:export-tags', icon: Document },
       { divided: true, label: '会话' },
       { label: '退出', command: 'file:exit', icon: SwitchButton },
     ],

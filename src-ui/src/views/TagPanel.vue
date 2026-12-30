@@ -1295,12 +1295,12 @@ function loadTagsForWorkspace() {
 onMounted(() => {
   loadTagsForWorkspace()
   window.addEventListener('close-context-menus', closeContextMenu)
-  window.addEventListener('taghive:tags-imported', loadTagsForWorkspace)
+  window.addEventListener('taghive:pack-loaded', loadTagsForWorkspace)
 })
 
 onUnmounted(() => {
   window.removeEventListener('close-context-menus', closeContextMenu)
-  window.removeEventListener('taghive:tags-imported', loadTagsForWorkspace)
+  window.removeEventListener('taghive:pack-loaded', loadTagsForWorkspace)
   removeEmojiPickerCloseHandler()
   endManageDrag(false)
 })

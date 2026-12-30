@@ -123,6 +123,8 @@ function readBatch(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]
 async function walkEntry(entry: FileSystemEntry, dir: string, result: DroppedItems): Promise<void> {
   try {
     if (entry.isFile) {
+      // 原工作区自己的标签数据，不是用户的文件
+      if (entry.name.toLowerCase().endsWith('.thepack')) return
       result.files.push({ file: await readFile(entry as FileSystemFileEntry), dir })
       return
     }

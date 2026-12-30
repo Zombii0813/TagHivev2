@@ -30,7 +30,7 @@ from ..core.indexer import build_file_meta
 from ..core.query_cache import get_query_cache
 from ..db import Repo
 from ..services.file_operations import filesystem_transaction
-from ..utils.ignore import UPLOAD_PART_SUFFIX
+from ..utils.ignore import PACK_SUFFIX, UPLOAD_PART_SUFFIX
 from ..utils.paths import is_within, normalized_path
 from .file_upload import (
     CLIENT_CLOSED_REQUEST,
@@ -184,16 +184,16 @@ def _contains_link(root: Path) -> bool:
     return False
 
 
-def _is_part_file(name: str) -> bool:
-    """是否为拖入复制还没收完整的临时文件。
+def _is_skipped_file(name: str) -> bool:
+    """是否不算用户的文件：拖入复制还没收完整的临时文件、原工作区自己的标签数据。
 
     Args:
         name: 文件名
 
     Returns:
-        是临时文件时为 True
+        要跳过时为 True
     """
-    return name.lower().endswith(UPLOAD_PART_SUFFIX)
+    return name.lower().endswith((UPLOAD_PART_SUFFIX, PACK_SUFFIX))
 
 
 def _modified_ms(stat: os.stat_result) -> int:
@@ -296,7 +296,7 @@ class _PlanBuilder:
                 if is_dir:
                     sub_dirs.append((Path(entry.path), f"{rel}/{entry.name}"))
                 elif is_file:
-                    if not _is_part_file(entry.name):
+                    if not _is_skipped_file(entry.name):
                         self.add_file(Path(entry.path), rel)
                 else:
                     # 设备文件、管道等无法复制的项目
@@ -310,7 +310,7 @@ class _PlanBuilder:
 def plan_import(payload: ImportPlanRequestDTO, repo: Repo = Depends(get_repo)):
     """把待粘贴的磁盘路径展开成顶层项目、目录与文件清单，只读不改任何东西。
 
-    目录逐级展开（含空目录），不跟随符号链接与目录联接，跳过还没收完整的临时文件；
+    目录逐级展开（含空目录），不跟随符号链接与目录联接，跳过还没收完整的临时文件与工作区的标签数据；
     读不了的项目计入 unreadable；其中顶层源本身读不了、是链接或是整个磁盘（盘符根、
     UNC 共享根）而跳过的另计入 top_unreadable。不存在的路径列进 missing。
     """
@@ -343,7 +343,7 @@ def plan_import(payload: ImportPlanRequestDTO, repo: Repo = Depends(get_repo)):
             builder.add_folder(path, folder_names.get(raw, path.name))
             kind = "folder"
         elif is_file:
-            if _is_part_file(path.name):
+            if _is_skipped_file(path.name):
                 continue
             count = len(builder.files)
             builder.add_file(path, "")

@@ -5,9 +5,8 @@ import { tagApi } from '../api/tags'
 import type { BatchAssignResult } from '../api/tags'
 import { useFileStore } from './files'
 
-function buildTagOrderKey(root?: string | null) {
-  return `taghive:tag-order:${root || '__global__'}`
-}
+/** 旧版本把标签顺序记在浏览器里，每个工作区一份，全局视图与媒体库共用 __global__ 那份 */
+const LEGACY_TAG_ORDER_PREFIX = 'taghive:tag-order:'
 
 function buildTagFilterModeKey(root?: string | null) {
   return `taghive:tag-filter-mode:${root || '__global__'}`
@@ -377,38 +376,46 @@ export const useTagStore = defineStore('tags', () => {
     return effectiveTagIds.value.has(tagId)
   }
 
-  /** 读出一个工作区里手工排好的标签顺序；没有记录或记录损坏时是空数组 */
-  function readTagOrder(root?: string): number[] {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(buildTagOrderKey(root)) ?? '[]')
-      if (Array.isArray(parsed)) return parsed.filter((id): id is number => typeof id === 'number')
-    } catch (error) {
-      console.warn('Failed to parse tag order:', error)
-    }
-    return []
-  }
-
-  function syncTagOrder(root?: string) {
-    const storedOrder = readTagOrder(root)
-    const tagIdSet = new Set(tags.value.map(tag => tag.id))
-    const seen = new Set<number>()
-    const validStored: number[] = []
-    for (const id of storedOrder) {
-      if (tagIdSet.has(id) && !seen.has(id)) {
-        validStored.push(id)
-        seen.add(id)
+  /**
+   * 把旧版本记在浏览器里的标签顺序交给后端，随工作区的标签数据保存。
+   *
+   * 要赶在打开工作区之前：读入工作区里的标签数据会写下一份顺序，之后就分不出有没有手工排过。
+   */
+  async function migrateLegacyTagOrders() {
+    const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index) ?? '')
+      .filter(key => key.startsWith(LEGACY_TAG_ORDER_PREFIX))
+    for (const key of keys) {
+      const place = key.slice(LEGACY_TAG_ORDER_PREFIX.length)
+      const root = place === '__global__' ? undefined : place
+      try {
+        const ids: unknown = JSON.parse(localStorage.getItem(key) ?? '[]')
+        if (Array.isArray(ids) && ids.length && !(await tagApi.getOrder(root))) {
+          await tagApi.setOrder(root, ids.filter((id): id is number => typeof id === 'number'))
+        }
+        localStorage.removeItem(key)
+      } catch (error) {
+        console.error('Failed to migrate tag order:', error)
       }
     }
-    const missingIds: number[] = []
-    for (const id of tagIdSet) {
-      if (!seen.has(id)) missingIds.push(id)
-    }
-    orderIds.value = [...validStored, ...missingIds]
-    persistTagOrder(root)
   }
 
+  /** 按保存过的顺序排，没排过的标签接在后面 */
+  function applyTagOrder(savedOrder: number[]) {
+    const known = new Set(tags.value.map(tag => tag.id))
+    orderIds.value = [...new Set([...savedOrder.filter(id => known.has(id)), ...known])]
+  }
+
+  // 还没写完的顺序：重取标签树前先等它，免得读回旧顺序
+  let savingOrder: Promise<void> = Promise.resolve()
+  // 拖动排序的次数：重取期间又排过时，取回来的顺序已经过时
+  let orderEdits = 0
+
   function persistTagOrder(root?: string) {
-    localStorage.setItem(buildTagOrderKey(root), JSON.stringify(orderIds.value))
+    const ids = [...orderIds.value]
+    orderEdits++
+    savingOrder = savingOrder
+      .then(() => tagApi.setOrder(root, ids))
+      .catch(error => { console.error('Failed to save tag order:', error) })
   }
 
   function persistExpandedFacets() {
@@ -488,9 +495,12 @@ export const useTagStore = defineStore('tags', () => {
     lastLoadedRoot.value = root
     loadTagFilterMode(root)
     try {
-      const loaded = await tagApi.getAll(root)
+      await savingOrder
+      const editsBefore = orderEdits
+      const [loaded, savedOrder] = await Promise.all([tagApi.getAll(root), tagApi.getOrder(root)])
       if (version !== loadVersion) return
       tags.value = loaded
+      const reorderedMeanwhile = orderEdits !== editsBefore && loadedRoot.value === (root ?? '')
       loadedRoot.value = root ?? ''
       const tab = useFileStore().activeTab
       const saved = tab.searchQuery.tags ?? []
@@ -498,7 +508,7 @@ export const useTagStore = defineStore('tags', () => {
       // 工作区视角不显示媒体库标签：旧条件里留下的维度或取值不恢复成看不见的选中
       // （tags.value 已换成新树，libraryTagIds 按新树算；files.ts 另有 watcher 清理查询条件）
       selectedTagIds.value = new Set(tab.browseMode === 'library' ? kept : withoutLibraryTags(kept))
-      syncTagOrder(root)
+      applyTagOrder(reorderedMeanwhile ? orderIds.value : savedOrder ?? [])
       // 普通父标签默认展开；维度默认折叠，手动展开过的保持展开
       resetExpanded()
     } catch (error) {
@@ -523,8 +533,7 @@ export const useTagStore = defineStore('tags', () => {
         ...(facetKind && facetMulti === false ? { facet_multi: false } : {}),
       })
       tags.value.push(tag)
-      // 排序按当前加载的那棵标签树记：新标签的作用域可能与它不同（例如全局的维度）
-      syncTagOrder(lastLoadedRoot.value)
+      applyTagOrder(orderIds.value)
       useFileStore().queueLibraryRefresh()
       return tag
     } catch (error) {
@@ -593,7 +602,6 @@ export const useTagStore = defineStore('tags', () => {
       tags.value = tags.value.filter(t => t.id !== id)
       selectedTagIds.value.delete(id)
       orderIds.value = orderIds.value.filter(tagId => tagId !== id)
-      persistTagOrder(lastLoadedRoot.value)
       // 这条路径不重取标签树：展开状态当场清掉，标签 id 可能被之后新建的标签复用
       expandedTagIds.value.delete(id)
       if (expandedFacetIds.delete(id)) persistExpandedFacets()
@@ -771,8 +779,8 @@ export const useTagStore = defineStore('tags', () => {
     getTagsByIds,
     getDescendantIds,
     toggleExpand,
-    readTagOrder,
     reorderTags,
+    migrateLegacyTagOrders,
     assignTagsToFiles,
     removeTagFromFiles,
   }

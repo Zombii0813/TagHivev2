@@ -29,7 +29,7 @@ from ..db import Repo
 from ..db.models import MediaStill
 from ..services import cover_store
 from .models import MediaStillDTO, MediaStillOrderDTO, MediaStillSaveAsDTO, MediaStillSavedDTO
-from .routes import get_repo, validate_save_target
+from .routes import get_repo
 from .threaded import threaded
 from .uploads import read_image_body
 
@@ -246,6 +246,31 @@ def _copy_atomically(source: Path, target: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _validate_save_target(raw: str) -> Path:
+    """校验保存对话框给出的目标路径。
+
+    Args:
+        raw: 请求里的目标路径
+
+    Returns:
+        目标路径
+
+    Raises:
+        HTTPException: 不是绝对路径、父目录不存在或目标是目录（400）
+    """
+    value = (raw or "").strip()
+    if not value:
+        raise HTTPException(status_code=400, detail="没有指定保存位置")
+    target = Path(value)
+    if not target.is_absolute():
+        raise HTTPException(status_code=400, detail="保存位置必须是绝对路径")
+    if not target.parent.is_dir():
+        raise HTTPException(status_code=400, detail="保存位置所在的目录不存在")
+    if target.is_dir():
+        raise HTTPException(status_code=400, detail="保存位置是一个目录")
+    return target
+
+
 @router.post("/{file_id}/stills/{still_id}/save-as", response_model=MediaStillSavedDTO)
 @threaded
 def save_still_as(
@@ -270,7 +295,7 @@ def save_still_as(
     source = Path(str(still.path))
     if not source.is_file():
         raise HTTPException(status_code=404, detail="Still image not found on disk")
-    target = validate_save_target(payload.target)
+    target = _validate_save_target(payload.target)
     try:
         _copy_atomically(source, target)
     except OSError as exc:

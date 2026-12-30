@@ -60,6 +60,7 @@ onUnmounted(() => {
 })
 
 onMounted(async () => {
+  await tagStore.migrateLegacyTagOrders()
   await appStore.initialize()
   // 工作区列表就绪后剔除跨会话恢复出的死标签页（其工作区已被移除）。
   // 必须等 initialize 完成：在那之前 workspaces 为空，会把全部标签页误判为失效。

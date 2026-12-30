@@ -426,7 +426,7 @@ async function chooseLocal() {
   choosingLocal.value = true
   let selected: string | null
   try {
-    selected = await invoke<string | null>('open_file_dialog', { extension: null })
+    selected = await invoke<string | null>('open_file_dialog')
   } catch (error) {
     console.error('Failed to open file dialog:', error)
     ElMessage.error('选择文件失败')

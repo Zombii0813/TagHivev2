@@ -98,6 +98,15 @@ async def lifespan(app: FastAPI):
     async_thumb.register_on_complete(schedule_thumbnail_broadcast)
     app.state.async_thumb = async_thumb
 
+    # 标签数据随工作区保存：后台跟随改动写入，读入别处的改动后通知前端
+    from app.api.websocket import schedule_pack_event
+    from app.services.workspace_pack import get_pack_service
+    packs = get_pack_service()
+    packs.on_loaded = lambda path: schedule_pack_event("workspace_pack_loaded", {"path": path})
+    packs.on_attached = lambda path: schedule_pack_event("workspace_pack_attached", {"path": path})
+    packs.on_error = lambda path, message: schedule_pack_event("workspace_pack_error", {"path": path, "message": message})
+    packs.start()
+
     # 后台清扫上传图：文件被删除后级联掉的封面、截图引用会留下孤儿图
     app.state.upload_sweep = asyncio.create_task(_sweep_uploads_in_background())
 
@@ -115,6 +124,7 @@ async def lifespan(app: FastAPI):
     for service in list(active_watches.values()):
         await asyncio.to_thread(service.stop)
     active_watches.clear()
+    await asyncio.to_thread(packs.stop)
 
     # 关闭时清理资源
     if hasattr(app.state, 'watch_service'):

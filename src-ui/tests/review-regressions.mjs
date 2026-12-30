@@ -1798,7 +1798,7 @@ try {
     const item = entry => ({ kind: 'file', webkitGetAsEntry: () => entry, getAsFile: () => null })
     const items = [
       item(fileEntry('a.jpg')),
-      item(dirEntry('相册', [fileEntry('b.jpg'), dirEntry('空')], [dirEntry('2024', [fileEntry('c.jpg'), fileEntry('坏', true)])])),
+      item(dirEntry('相册', [fileEntry('b.jpg'), dirEntry('空'), fileEntry('.taghive.thepack')], [dirEntry('2024', [fileEntry('c.jpg'), fileEntry('坏', true)])])),
       { kind: 'string', webkitGetAsEntry: () => { throw new Error('not a file') } },
       // 取不到条目的（合成的拖拽数据）退回 File 对象
       { kind: 'file', webkitGetAsEntry: () => null, getAsFile: () => ({ name: 'loose.txt', size: 1 }) },

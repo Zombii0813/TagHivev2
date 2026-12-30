@@ -49,6 +49,26 @@ def bump_data_generation() -> int:
         return _data_generation
 
 
+# 标签数据的版本号，只在改了标签、关联、媒体信息、媒体库的事务结束后加一
+_tag_data_generation = 0
+
+
+def tag_data_generation() -> int:
+    """读取标签数据的版本号，工作区数据包据此判断要不要保存。
+
+    Returns:
+        当前版本号
+    """
+    return _tag_data_generation
+
+
+def bump_tag_data_generation() -> None:
+    """标签数据的版本号加一，由 db.session 的连接事件在事务结束后调用。"""
+    global _tag_data_generation
+    with _data_generation_lock:
+        _tag_data_generation += 1
+
+
 @dataclass
 class CacheEntry(Generic[T]):
     """缓存条目"""

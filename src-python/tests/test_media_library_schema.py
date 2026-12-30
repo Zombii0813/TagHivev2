@@ -102,9 +102,9 @@ def v2_db(tmp_path: Path) -> Generator[Path, None, None]:
     _reset_engine()
 
 
-def test_schema_version_is_seven():
+def test_schema_version_is_eight():
     """当前应用的数据库版本号。"""
-    assert SCHEMA_VERSION == 7
+    assert SCHEMA_VERSION == 8
 
 
 def test_v2_database_migrates_to_latest(v2_db: Path):
@@ -157,7 +157,7 @@ def test_fresh_database_starts_at_latest(tmp_db: Path):
     assert {"facet_kind", "cover_path", "facet_multi"} <= state["tag_columns"]
     assert {"media_libraries", "media_library_roots", "media_library_facets", "media_meta"} <= state["tables"]
     assert {"idx_tags_sibling_name", "idx_file_tags_tag_file", "idx_media_libraries_position"} <= state["indexes"]
-    assert state["library_columns"] == {"id", "name", "card_style", "media_types", "icon", "position", "created_at"}
+    assert state["library_columns"] == {"id", "name", "card_style", "media_types", "icon", "position", "uid", "changed_at", "created_at"}
     assert "cover_mode" in state["media_meta_columns"]
     assert "media_stills" in state["tables"]
     assert {"idx_media_stills_file_position", "idx_media_stills_path"} <= state["indexes"]
@@ -273,7 +273,7 @@ def test_v4_libraries_and_facets_migrate_to_latest(v4_db: Path):
 
     assert after["version"] == SCHEMA_VERSION
     assert "facet_multi" in after["tag_columns"]
-    assert after["library_columns"] == {"id", "name", "card_style", "media_types", "icon", "position", "created_at"}
+    assert after["library_columns"] == {"id", "name", "card_style", "media_types", "icon", "position", "uid", "changed_at", "created_at"}
     assert "idx_media_libraries_workspace" not in after["indexes"]
     assert "idx_media_libraries_position" in after["indexes"]
     assert after["links"] == before["links"] and after["files"] == before["files"]
@@ -395,8 +395,8 @@ def test_v5_database_gains_facet_multi(v5_db: Path):
     _reset_engine()
     after = _snapshot(v5_db)
 
-    assert after["version"] == SCHEMA_VERSION == 7
-    assert after["tag_columns"] == before["tag_columns"] | {"facet_multi"}
+    assert after["version"] == SCHEMA_VERSION == 8
+    assert after["tag_columns"] == before["tag_columns"] | {"facet_multi", "uid", "changed_at"}
     assert (after["tags"], after["links"], after["files"]) == (before["tags"], before["links"], before["files"])
     connection = _connect(v5_db)
     try:
@@ -471,7 +471,7 @@ def test_v6_database_gains_cover_mode_and_stills(v6_db: Path):
     _reset_engine()
     after = _snapshot(v6_db)
 
-    assert after["version"] == SCHEMA_VERSION == 7
+    assert after["version"] == SCHEMA_VERSION == 8
     assert after["media_meta_columns"] == before["media_meta_columns"] | {"cover_mode"}
     assert "media_stills" in after["tables"]
     assert {"idx_media_stills_file_position", "idx_media_stills_path"} <= after["indexes"]

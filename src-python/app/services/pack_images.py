@@ -1,192 +1,71 @@
-"""标签包里的图片：封面与照片的收集、写出、读回
+"""工作区数据包里的图片：封面与照片
 
-封面和照片墙的图存在本机，路径换一台机器就失效，所以随标签包带上图片本身。
-图片可能有几千张、合计几个 GB，整包读进内存放不下，因此写出和读回都逐张进行：
-主体 JSON 写在一行里，``images`` 是最后一个键，它的每一项各占一行::
+封面和照片墙的图存在本机的应用数据目录，工作区的数据要能带着走，就得把图片也放进
+工作区。每张图片在数据包里按内容哈希存一份，只在第一次用到时写。
 
-    {"schema_version": 4, ..., "images":{
-    "i_ab12": "<base64>",
-    "i_cd34": "<base64>"
-    }}
+数据包里用一条「封面记录」指明一张图，与机器无关：
 
-整体仍是一个合法的 JSON 对象，不认识 ``images`` 的旧版本照常读取其余内容。
-预览只需要读第一行；提交时再从头逐行取需要的图。
+- ``{"image": "covers/<哈希>.jpg"}``：图片在数据包里。``covers``、``stills`` 是它在
+  应用数据目录里的位置；照片同时设为封面时两处是同一个文件，界面才认得出「当前封面」。
+- ``{"file": "电影/封面.jpg"}``：就是工作区里的文件，只记相对路径。
+- ``{"mode": "thumbnail"}``：固定用视频自己的截图。
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
+import hashlib
 import io
-import json
 import logging
-import zlib
-from dataclasses import dataclass
+import re
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Collection, Iterator
+from typing import Any, Iterable
 
 from PIL import Image, ImageOps
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
 
+from ..db.models import File, FolderCover, MediaMeta, Tag, WorkspacePackImage
 from ..utils.media_reader import open_media
-from ..utils.paths import normalized_path
-from . import cover_store
+from ..utils.paths import is_within, path_prefix
+from . import cover_store, pack_format
 
 logger = logging.getLogger(__name__)
 
-# 主体那一行的结尾；读取时据此判断后面跟着逐行的图片
-_IMAGES_OPEN = ',"images":{'
-# 用工作区里（或别处）的大图当封面时，包里带的是缩小后的版本：封面最多铺满一屏，
-# 几十 MB 的原图没有必要
+# 数据包里引用图片的写法；内容来自外部，不符合的一律不认，不会被带到别的目录去
+_REFERENCE = re.compile(r"^(covers|stills)/([0-9a-f]{32})\.(jpg|png|webp|gif|bmp)$")
+# 工作区以外的大图当封面时，存进数据包的是缩小后的版本：封面最多铺满一屏，不需要原图
 _ORIGINAL_MAX_BYTES = 1024 * 1024
 _COVER_MAX_SIDE = 1600
 _COVER_QUALITY = 88
-# gzip 流损坏或被截断时的异常
-STREAM_ERRORS = (OSError, EOFError, zlib.error)
 
 
-@dataclass(frozen=True)
-class PackFile:
-    """磁盘上的一个标签包，提交导入时据此确认它还是预览时的那一份。
+def is_reference(value: Any) -> bool:
+    """判断是不是合法的图片引用。
 
-    Attributes:
-        path: 标签包路径
-        size: 预览时的大小（字节）
-        mtime_ns: 预览时的修改时间（纳秒）
+    Args:
+        value: 数据包里的值
+
+    Returns:
+        形如 ``covers/<哈希>.jpg`` 时为 True
     """
-
-    path: Path
-    size: int
-    mtime_ns: int
-
-    @classmethod
-    def of(cls, path: Path) -> PackFile:
-        """记下标签包当前的大小与修改时间。
-
-        Args:
-            path: 标签包路径
-
-        Returns:
-            标签包信息
-
-        Raises:
-            OSError: 文件不存在或读不到
-        """
-        stat = path.stat()
-        return cls(path=path, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-
-    def unchanged(self) -> bool:
-        """标签包是否还在原处、内容没有换过。
-
-        Returns:
-            大小与修改时间都没变时为 True
-        """
-        try:
-            return PackFile.of(self.path) == self
-        except OSError:
-            return False
+    return isinstance(value, str) and _REFERENCE.match(value) is not None
 
 
-class ImageCollector:
-    """导出时收集封面与照片，编码后写进暂存文件，等主体写完再接上去。
+def local_path(reference: str) -> Path:
+    """图片引用在本机的位置（图片不一定已经在那里）。
 
-    同一张图只写一份：上传图按内容命名，文件名就是内容标识；其他图片按路径认。
+    Args:
+        reference: 合法的图片引用
 
-    Attributes:
-        failed: 没能带上、也没有工作区内相对路径可用的源图路径
+    Returns:
+        应用数据目录里的路径
     """
-
-    def __init__(self, spool: BinaryIO, relative: Callable[[str], str | None]) -> None:
-        """初始化。
-
-        Args:
-            spool: 暂存图片的可读写二进制文件
-            relative: 把 POSIX 路径换成工作区内相对路径的函数，不在工作区里时返回 None
-        """
-        self._spool = spool
-        self._relative = relative
-        self._ids: dict[str, str | None] = {}
-        self._written: set[str] = set()
-        self.failed: set[str] = set()
-
-    @property
-    def count(self) -> int:
-        """已写进暂存文件的图片数。"""
-        return len(self._written)
-
-    def cover(self, path: str | None) -> dict[str, Any] | None:
-        """收集一张封面。
-
-        Args:
-            path: 封面图片或视频的本机路径，没有封面时为空
-
-        Returns:
-            包里的封面记录：``image`` 是图片标识，``file``、``size`` 是工作区内的相对路径
-            与大小（目标机器上有同一个文件时直接引用它）；没有封面或哪样都给不出时为 None
-        """
-        if not path:
-            return None
-        source = Path(path)
-        record: dict[str, Any] = {}
-        image_id = self._collect(source)
-        if image_id is not None:
-            record["image"] = image_id
-        rel = self._relative(source.as_posix())
-        if rel:
-            try:
-                record["size"] = source.stat().st_size
-                record["file"] = rel
-            except OSError:
-                pass
-        if not record:
-            self.failed.add(source.as_posix())
-            return None
-        return record
-
-    def still(self, path: str) -> str | None:
-        """收集一张照片。
-
-        Args:
-            path: 照片的本机路径
-
-        Returns:
-            图片标识；读不到时为 None
-        """
-        image_id = self._collect(Path(path))
-        if image_id is None:
-            self.failed.add(Path(path).as_posix())
-        return image_id
-
-    def _collect(self, source: Path) -> str | None:
-        """把一张图编码进暂存文件，已收集过的直接返回标识。
-
-        Args:
-            source: 图片路径
-
-        Returns:
-            图片标识；不是图片或读不到时为 None
-        """
-        key = normalized_path(source)
-        if key in self._ids:
-            return self._ids[key]
-        uploaded = cover_store.is_managed_upload(source)
-        image_id: str | None = f"i_{source.stem}" if uploaded else f"p_{len(self._ids)}"
-        if image_id not in self._written:
-            try:
-                raw = source.read_bytes() if uploaded else _portable_bytes(source)
-            except Exception as exc:  # 坏图让 Pillow 抛出的异常类型不固定（EXIF 不规范时是 struct.error、TypeError）
-                logger.info("[tag_transfer] image not embedded %s: %s", source, exc)
-                image_id = None
-            else:
-                separator = b",\n" if self._written else b""
-                self._spool.write(separator + json.dumps(image_id).encode("ascii") + b': "')
-                self._spool.write(base64.b64encode(raw) + b'"')
-                self._written.add(image_id)
-        self._ids[key] = image_id
-        return image_id
+    folder, name = reference.split("/", 1)
+    return (cover_store.stills_dir() if folder == "stills" else cover_store.covers_dir()) / name
 
 
 def _portable_bytes(source: Path) -> bytes:
-    """取一张本地图片适合放进标签包的内容。
+    """取一张本地图片适合放进数据包的内容。
 
     Args:
         source: 图片路径
@@ -209,95 +88,245 @@ def _portable_bytes(source: Path) -> bytes:
         return buffer.getvalue()
 
 
-def write_body(stream: BinaryIO, body: dict[str, Any], spool: BinaryIO) -> None:
-    """写出标签包主体，把暂存的图片接在最后。
+class ImageReferences:
+    """把本机的封面路径换成与机器无关的封面记录。
 
-    Args:
-        stream: 目标流（已套上 gzip）
-        body: 不含图片的主体
-        spool: ImageCollector 写好的暂存文件
+    工作区以外的图片要读内容、缩小后才知道哈希，结果按「路径、大小、修改时间」记进数据库，
+    同一张图只算一次。
     """
-    text = json.dumps(body, ensure_ascii=False)
-    if not spool.tell():
-        stream.write(text.encode("utf-8"))
-        return
-    stream.write(text[:-1].encode("utf-8") + _IMAGES_OPEN.encode("ascii") + b"\n")
-    spool.seek(0)
-    while chunk := spool.read(1024 * 1024):
-        stream.write(chunk)
-    stream.write(b"\n}}")
 
+    def __init__(self) -> None:
+        """初始化空的缓存。"""
+        self._outside: dict[tuple[str, int, int], str | None] = {}
+        self._sources: dict[str, Path] = {}
 
-def read_body(stream: BinaryIO) -> Any:
-    """读出标签包主体，不读图片。
+    def prepare(self, session: Session, workspace: str) -> None:
+        """先算好一个工作区要用到的外部图片。每张大图要一秒多，不能等占了数据库写锁再算。
 
-    Args:
-        stream: 解压后的流，位于开头
+        Args:
+            session: 数据库会话，算出新结果时提交
+            workspace: 工作区根（POSIX 形式）
+        """
+        paths = set(session.execute(
+            select(Tag.cover_path).where(or_(Tag.workspace.is_(None), Tag.workspace == workspace))
+            .union(
+                select(MediaMeta.cover_path).join(File, File.id == MediaMeta.file_id)
+                .where(path_prefix(File.path, workspace)),
+                select(FolderCover.cover_path).where(path_prefix(FolderCover.folder_path, workspace, include_self=True)),
+            )
+        ).scalars())
+        outside = [
+            path for path in paths
+            if path and not cover_store.is_managed_upload(path) and not is_within(path, workspace)
+        ]
+        for path in outside:
+            source = Path(path)
+            key = self._key(source)
+            if key is None or key in self._outside:
+                continue
+            stamp = f"{key[1]}:{key[2]}"
+            row = session.get(WorkspacePackImage, key[0])
+            if row is None or row.stamp != stamp:
+                try:
+                    reference = self._compute(source)
+                except OSError:
+                    continue  # 只是这次读不到，下次再算
+                row = session.merge(WorkspacePackImage(path=key[0], stamp=stamp, reference=reference))
+                session.commit()
+            self._outside[key] = row.reference
+            if row.reference:
+                self._sources[row.reference] = source
 
-    Returns:
-        JSON 顶层值；后面带着图片时，``images`` 为空对象
+    def cover(self, path: str | None, workspace: str) -> dict[str, str] | None:
+        """封面路径对应的封面记录。
 
-    Raises:
-        UnicodeDecodeError: 不是 UTF-8
-        json.JSONDecodeError: 不是合法的 JSON
-    """
-    first = stream.readline().rstrip(b"\r\n")
-    if first.endswith(_IMAGES_OPEN.encode("ascii")):
-        return json.loads(first.decode("utf-8") + "}}")
-    return json.loads((first + b"\n" + stream.read()).decode("utf-8"))
+        Args:
+            path: 本机的封面路径
+            workspace: 工作区根（POSIX 形式）
 
+        Returns:
+            封面记录；没有封面，或是工作区以外的视频、读不到的图片时为 None
+        """
+        if not path:
+            return None
+        if cover_store.is_managed_upload(path):
+            return {"image": self.still(path)}
+        if is_within(path, workspace):
+            return {"file": Path(path).as_posix()[len(workspace.rstrip("/")) + 1:]}
+        reference = self._outside_reference(Path(path))
+        return {"image": reference} if reference else None
 
-def _iter_images(stream: BinaryIO, wanted: Collection[str]) -> Iterator[tuple[str, bytes]]:
-    """逐行取出需要的图片。
+    @staticmethod
+    def still(path: str) -> str:
+        """应用数据目录里的图片对应的引用。
 
-    Args:
-        stream: 解压后的流，位于开头
-        wanted: 需要的图片标识
+        Args:
+            path: covers/ 或 stills/ 里的图片路径
 
-    Yields:
-        (图片标识, 图片内容)；内容损坏的跳过
-    """
-    if not stream.readline().rstrip(b"\r\n").endswith(_IMAGES_OPEN.encode("ascii")):
-        return
-    for line in stream:
-        entry = line.strip().rstrip(b",")
-        if entry == b"}}":
-            return
+        Returns:
+            图片引用
+        """
+        folder = "stills" if cover_store.is_uploaded_cover(path, cover_store.stills_dir()) else "covers"
+        return f"{folder}/{Path(path).name}"
+
+    @staticmethod
+    def _key(source: Path) -> tuple[str, int, int] | None:
+        """图片的标识：路径、大小、修改时间。
+
+        Args:
+            source: 图片路径
+
+        Returns:
+            标识；读不到时为 None
+        """
         try:
-            ((image_id, encoded),) = json.loads(b"{" + entry + b"}").items()
-            if image_id in wanted:
-                yield image_id, base64.b64decode(encoded, validate=True)
-        except (ValueError, TypeError, binascii.Error) as exc:
-            logger.warning("[tag_transfer] skip broken image entry: %s", exc)
+            stat = source.stat()
+        except OSError:
+            return None
+        return source.as_posix(), stat.st_size, stat.st_mtime_ns
+
+    @staticmethod
+    def _compute(source: Path) -> str | None:
+        """读出图片，算它的引用。
+
+        Args:
+            source: 图片路径
+
+        Returns:
+            图片引用；不是能识别的图片时为 None
+
+        Raises:
+            OSError: 暂时读不到，例如被别的程序独占、网盘上的文件还没下载
+        """
+        try:
+            with open_media(source) as reader:
+                reader.read(1)
+        except OSError as exc:
+            logger.info("[pack] cover outside the workspace not readable %s: %s", source, exc)
+            raise
+        try:
+            raw = _portable_bytes(source)
+            with Image.open(io.BytesIO(raw)) as image:
+                extension = cover_store.ALLOWED_FORMATS[image.format or ""]
+            return f"covers/{hashlib.sha256(raw).hexdigest()[:32]}.{extension}"
+        except Exception as exc:  # 坏图让 Pillow 抛出的异常类型不固定
+            logger.info("[pack] cover outside the workspace not included %s: %s", source, exc)
+            return None
+
+    def _outside_reference(self, source: Path) -> str | None:
+        """工作区以外的一张图片的引用。
+
+        Args:
+            source: 图片路径
+
+        Returns:
+            图片引用；读不到或不是图片时为 None
+        """
+        key = self._key(source)
+        if key is None:
+            return None
+        if key not in self._outside:
+            try:
+                reference = self._outside[key] = self._compute(source)
+            except OSError:
+                return None
+            if reference:
+                self._sources[reference] = source
+        return self._outside[key]
+
+    def content(self, reference: str) -> bytes | None:
+        """读出一张图片放进数据包的内容。
+
+        Args:
+            reference: 图片引用
+
+        Returns:
+            图片内容；本机没有时为 None
+        """
+        path = local_path(reference)
+        try:
+            if path.is_file():
+                return path.read_bytes()
+            source = self._sources.get(reference)
+            return _portable_bytes(source) if source is not None else None
+        except Exception as exc:  # 同上
+            logger.warning("[pack] cannot read image %s: %s", reference, exc)
+            return None
 
 
-def save_images(stream: BinaryIO, covers: Collection[str], stills: Collection[str]) -> dict[str, str]:
-    """把需要的图片存进应用数据目录。
-
-    被当作照片用的存进 stills/，其余存进 covers/：照片同时设为封面时两处是同一个文件，
-    界面才认得出「这张是当前封面」。最后没用上的图由启动时的清扫回收。
+def collect_references(state: dict[str, Any]) -> set[str]:
+    """列出一份工作区数据用到的全部图片引用。
 
     Args:
-        stream: 解压后的流，位于开头
-        covers: 用作封面的图片标识
-        stills: 用作照片的图片标识
+        state: 工作区数据，结构见 pack_state
 
     Returns:
-        {图片标识: 保存后的 POSIX 路径}；包里没有、或不能识别的图片不在结果里
+        图片引用集合
+    """
+    covers = [item.get("cover") for item in state["tags"].values()]
+    covers += [item.get("cover") for item in state["files"].values()]
+    covers += state["folders"].values()
+    references = {cover["image"] for cover in covers if cover and "image" in cover}
+    for item in state["files"].values():
+        references.update(item.get("stills", ()))
+    return references
+
+
+def _digest(reference: str) -> str:
+    """取出引用里的内容哈希。
+
+    Args:
+        reference: 图片引用
+
+    Returns:
+        32 位十六进制哈希
+    """
+    return reference.split("/", 1)[1].split(".", 1)[0]
+
+
+def by_digest(references: Iterable[str]) -> dict[str, str]:
+    """按内容哈希归并图片引用：同一张图既是照片又是封面时，数据包里只存一份。
+
+    Args:
+        references: 图片引用
+
+    Returns:
+        内容哈希到其中一个引用
+    """
+    return {_digest(reference): reference for reference in references}
+
+
+def restore_images(pack: Path, references: Iterable[str]) -> int:
+    """把本机缺少的图片从数据包取到应用数据目录。
+
+    Args:
+        pack: 数据包路径
+        references: 需要的图片引用
+
+    Returns:
+        没能取到的图片数：数据包里没有，或内容损坏
 
     Raises:
-        OSError: 写入失败（磁盘已满等）
+        OSError: 写入应用数据目录失败
     """
-    wanted = set(covers) | set(stills)
-    saved: dict[str, str] = {}
-    for image_id, raw in _iter_images(stream, wanted):
-        if len(raw) > cover_store.MAX_COVER_BYTES:
+    wanted = [reference for reference in references if not local_path(reference).is_file()]
+    contents = pack_format.read_images(pack, map(_digest, wanted), cover_store.MAX_COVER_BYTES)
+    missing = 0
+    for index, reference in enumerate(wanted):
+        try:
+            raw = next(contents)
+        except (OSError, pack_format.PackError) as exc:
+            logger.warning("[pack] images not available %s: %s", pack, exc)
+            return missing + len(wanted) - index
+        # 哈希与内容对得上，保存后的文件名才会就是引用里写的那个
+        if raw is None or hashlib.sha256(raw).hexdigest()[:32] != _digest(reference):
+            logger.warning("[pack] image not available %s", reference)
+            missing += 1
             continue
+        target = local_path(reference)
         try:
-            save = cover_store.save_uploaded_still if image_id in stills else cover_store.save_uploaded_cover
-            saved[image_id] = save(raw).as_posix()
+            missing += cover_store.save_uploaded_cover(raw, target.parent).name != target.name
         except cover_store.CoverUploadError as exc:
-            logger.warning("[tag_transfer] skip image %s: %s", image_id, exc)
-        if len(saved) == len(wanted):
-            break
-    return saved
+            logger.warning("[pack] skip image %s: %s", reference, exc)
+            missing += 1
+    return missing

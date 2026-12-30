@@ -1,4 +1,4 @@
-import { apiClient, PACK_TIMEOUT_MS } from './client'
+import { apiClient } from './client'
 import { useAppStore } from '../stores/app'
 import type { Tag, CreateTagRequest, UpdateTagRequest } from '../types'
 
@@ -83,26 +83,15 @@ export const tagApi = {
     })
   },
 
-  // 把指定 workspace 的标签包写到 target（保存对话框选定的路径）；tagOrder 是标签面板里手工排好的顺序
-  async exportPack(workspace: string, target: string, includeThumbnails: boolean, tagOrder: number[]): Promise<TagExportResult> {
-    return apiClient.post<TagExportResult>(
-      '/api/tags/export',
-      { workspace, target, include_thumbnails: includeThumbnails, tag_order: tagOrder },
-      { timeout: PACK_TIMEOUT_MS },
-    )
+  // 取手工排好的标签顺序；root 为空是全局视图与媒体库共用的那份，没有排过时为 null
+  async getOrder(root?: string): Promise<number[] | null> {
+    const { tag_ids } = await apiClient.get<{ tag_ids: number[] | null }>('/api/tags/order', { params: { root } })
+    return tag_ids
   },
 
-  // 读取本机的标签包，获取导入预览
-  async importPreview(workspace: string, path: string): Promise<ImportPreview> {
-    return apiClient.post<ImportPreview>('/api/tags/import/preview', { workspace, path }, { timeout: PACK_TIMEOUT_MS })
-  },
-
-  async importRelocate(req: ImportRelocateRequest): Promise<ImportPreview> {
-    return apiClient.post<ImportPreview>('/api/tags/import/relocate', req)
-  },
-
-  async importCommit(req: ImportCommitRequest): Promise<ImportSummary> {
-    return apiClient.post<ImportSummary>('/api/tags/import/commit', req, { timeout: PACK_TIMEOUT_MS })
+  // 保存手工排好的标签顺序
+  async setOrder(root: string | undefined, tagIds: number[]): Promise<void> {
+    await apiClient.put('/api/tags/order', { root: root ?? null, tag_ids: tagIds })
   },
 }
 
@@ -115,100 +104,6 @@ export interface BatchAssignResult {
   removed_tag_ids?: number[]
   /** 原有取值被替换掉的文件数 */
   replaced_files?: number
-}
-
-// ===== 导入导出相关类型 =====
-
-export interface TagExportResult {
-  path: string
-  /** 随包带上的封面与照片数 */
-  images: number
-  /** 源图已不在或读不出来、没能带上的图片数 */
-  images_failed: number
-}
-
-export interface ExportedTagPreview {
-  export_id: string
-  name: string
-  color?: string | null
-  icon?: string | null
-  description?: string | null
-  parent_export_id?: string | null
-  /** 浏览维度类型（person / category）；普通标签为空 */
-  facet_kind?: string | null
-  /** 维度的取值能否交叉；v4 之前的包缺省为可交叉 */
-  facet_multi?: boolean
-  conflict: boolean
-  existing_tag_id?: number | null
-  /** 维度下第二层及更深的标签：导入时并入所属取值，不单独建 */
-  merged_into_value?: boolean
-}
-
-export interface FileMatchEntryPreview {
-  rel_path: string
-  name: string
-  size: number
-  mtime?: number | null
-  tag_export_ids: string[]
-  candidate_file_ids: number[]
-  thumbnail?: string | null  // base64(small 缩略图)，导出包未携带时为 null
-}
-
-export interface ImportPreview {
-  token: string
-  schema_version: number
-  exported_at: string
-  source_workspace: string
-  target_workspace: string
-  tags: ExportedTagPreview[]
-  unique: FileMatchEntryPreview[]
-  multiple: FileMatchEntryPreview[]
-  unmatched: FileMatchEntryPreview[]
-}
-
-export interface ImportRelocateRequest {
-  token: string
-  mode: 'manual' | 'skip_all'
-  rel_path?: string | null
-  file_id?: number | null
-}
-
-export interface ImportTagDecision {
-  export_id: string
-  strategy: 'skip' | 'merge' | 'rename'
-  new_name?: string | null
-}
-
-export interface ImportFileDecision {
-  rel_path: string
-  file_ids: number[]
-}
-
-export interface ImportCommitRequest {
-  token: string
-  tag_decisions: ImportTagDecision[]
-  file_decisions: ImportFileDecision[]
-}
-
-export interface ImportSummary {
-  tags_created: number
-  tags_reused: number
-  files_linked: number
-  files_skipped: number
-  /** 随标签包一起建出来的媒体库数量；旧版本的包里没有媒体库，为 0 */
-  libraries_created: number
-  /** 补写了片名或年份的文件数量（只填本地为空的字段） */
-  meta_written: number
-  /** 因指向浏览维度本身而没有导入的文件关联数（本地文件 × 维度）；维度不能直接加给文件 */
-  facet_links_dropped: number
-  /** 不可交叉维度里没有写入的关联数：本地已有别的取值的保留本地，同一条记录的第二个取值不写 */
-  single_value_skipped?: number
-  /** 写入的封面数：标签、媒体与目录的合计（本地已有封面的不覆盖） */
-  covers_written: number
-  /** 写入的照片数 */
-  stills_written: number
-  /** 需要写入但没能写入的图片数 */
-  images_failed: number
 }
 
 // ===== 浏览维度历史数据的检查与整理 =====

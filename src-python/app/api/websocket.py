@@ -13,6 +13,7 @@ from ..db import get_session, Repo
 from ..core.indexer import build_file_meta
 from ..services.watch_service import WatchService
 from ..services.file_operations import serialized_filesystem
+from ..services.workspace_pack import get_pack_service
 from ..security import ALLOWED_ORIGINS, valid_token
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,22 @@ def schedule_libraries_changed(library_ids: list[int]) -> None:
         logger.error(f"schedule_libraries_changed failed: {e}")
 
 
+def schedule_pack_event(event: str, payload: dict) -> None:
+    """从数据包的后台线程把事件广播调度到主事件循环。
+
+    Args:
+        event: workspace_pack_loaded、workspace_pack_attached 或 workspace_pack_error
+        payload: 事件内容
+    """
+    loop = get_main_loop()
+    if loop is None or not connected_clients:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(sio.emit(event, payload), loop)
+    except Exception as e:
+        logger.error(f"schedule_pack_event failed: {e}")
+
+
 def schedule_thumbnail_broadcast(result, task) -> None:
     """异步生成器工作线程的回调：把广播协程调度到主事件循环。
 
@@ -151,6 +168,7 @@ async def connect(sid: str, environ: dict, auth: dict | None = None):
 async def disconnect(sid: str):
     """客户端断开连接"""
     connected_clients.discard(sid)
+    await asyncio.to_thread(get_pack_service().close, sid)
 
     # 停止该客户端的文件监控
     if sid in active_watches:
@@ -175,6 +193,7 @@ async def subscribe_workspace(sid: str, data: dict):
     if sid in active_watches:
         await asyncio.to_thread(active_watches.pop(sid).stop)
     if not paths:
+        await asyncio.to_thread(get_pack_service().close, sid)
         return
     loop = asyncio.get_running_loop()
     service = WatchService()
@@ -193,6 +212,9 @@ async def subscribe_workspace(sid: str, data: dict):
                 on_move=lambda p, d, root=path: dispatch(p, "moved", d, root=root),
                 on_directory=lambda p, root=path: dispatch(p, "directory", root=root))
     active_watches[sid] = service
+    # 工作区里的标签数据被别的机器改过（或本机第一次打开）：先扫描，扫描完成后读入
+    for path in await asyncio.to_thread(get_pack_service().open, sid, paths):
+        _start_pack_scan(sid, path)
     await sio.emit("subscribed", {"paths": paths}, room=sid)
 
 
@@ -297,6 +319,19 @@ async def _handle_file_change(
 
 _scan_queue_lock = asyncio.Lock()
 _scan_jobs = {}
+_pack_scans: set[asyncio.Task] = set()
+
+
+def _start_pack_scan(sid: str, path: str) -> None:
+    """为读取数据包启动一次扫描。
+
+    Args:
+        sid: 发起的客户端
+        path: 工作区路径
+    """
+    task = asyncio.create_task(start_scan(sid, {"path": path, "for_pack": True}))
+    _pack_scans.add(task)  # 事件循环只持有弱引用，这里留着，免得执行到一半被回收
+    task.add_done_callback(_pack_scans.discard)
 
 
 @sio.event
@@ -323,11 +358,15 @@ async def start_scan(sid: str, data: dict):
         await sio.emit("scan_error", {"message": "工作区不可访问", "remaining": sum(j["sid"] == sid for j in _scan_jobs.values())}, room=sid)
         return
     key = str(path.resolve()).lower()
-    if any(job["key"] == key for job in _scan_jobs.values()) or len(_scan_jobs) >= 64:
+    for_pack = bool(data.get("for_pack"))
+    running = next((job for job in _scan_jobs.values() if job["key"] == key), None)
+    if running is not None and (for_pack or running["for_pack"]):
+        return  # 添加工作区时，读取数据包与用户发起的扫描会先后到：做一次就够
+    if running is not None or len(_scan_jobs) >= 64:
         await sio.emit("scan_error", {"message": "扫描已排队或队列已满", "remaining": sum(j["sid"] == sid for j in _scan_jobs.values())}, room=sid)
         return
     task_id = uuid.uuid4().hex
-    job = {"id": task_id, "sid": sid, "key": key, "cancel": threading.Event()}
+    job = {"id": task_id, "sid": sid, "key": key, "cancel": threading.Event(), "for_pack": for_pack}
     _scan_jobs[task_id] = job
     loop = asyncio.get_running_loop()
     latest = {}
@@ -363,6 +402,7 @@ async def start_scan(sid: str, data: dict):
             await sio.emit("scan_started", {"task_id": task_id, "path": path.as_posix()}, room=sid)
             sender = asyncio.create_task(progress_sender())
             total = await asyncio.to_thread(worker)
+            await asyncio.to_thread(get_pack_service().sync, path)
             from ..core.query_cache import get_query_cache
             get_query_cache().clear()
             await broadcast_folder_tree_changed(path.as_posix())

@@ -25,11 +25,20 @@ TagHive 是一款基于标签的桌面文件管理工具。
 
 - 浏览维度是 `facet_kind` 非空的顶级标签，取值是它的直接子标签，只有一层；两者都是全局标签，维度本身不能加给文件。新建维度一律是 `category`
 - 媒体库只是标签的浏览视图，不属于任何工作区，也不是浏览模式。文件与取值的关系只存在 `file_tags`，库与维度的关系只存在 `media_library_facets`，不另存副本
-- 给文件加标签一律经过 `Repo.attach_tags`、`attach_tags_to_files`：拦截维度、替换不可交叉维度（`facet_multi` 为假）下原有的取值都在这里，不另写。合并标签、挪父级、切换 `facet_multi` 这些结构性操作不删已有关联
+- 给文件加标签一律经过 `Repo.attach_tags`、`attach_tags_to_files`：拦截维度、替换不可交叉维度（`facet_multi` 为假）下原有的取值都在这里，不另写；只有读入数据包用 `attach_tag_pairs`，取舍在合并时已定好。合并标签、挪父级、切换 `facet_multi` 这些结构性操作不删已有关联
 - 删除媒体库的规则只写在 `Repo.plan_media_library_deletion`（范围判定复用 `_scope_ids_select`）：`Repo.delete_media_library` 与删除预览接口都按它算出的同一份计划，改规则时只改这里
 - 工作区视角（含全局视图）不显示维度与取值，媒体库视角只显示当前库的。过滤只在显示层做（`tagStore.libraryTagIds`、`workspaceTagTree`、`withoutLibraryTags`），不裁剪 `tagStore` 的标签树；工作区里整体替换文件标签时，把文件原有的维度取值并回去
 - 媒体库视角下点标签树不改变文件区，按取值筛选只走交叉筛选条
 - 应用内移动、删除目录时，在同一事务里改写媒体库的范围目录（`Repo.relocate_library_roots`、`drop_library_roots_within`），提交后发 `libraries_changed` 事件
+
+### 工作区数据包
+
+- 标签数据的随身副本是 `<工作区>/.taghive.thepack` 一个文件，图片也在里面；保存只在末尾追加，不整个重写（图片可能有几个 GB），规则见 `docs/reference.md` 的「工作区数据包」。标签、媒体库、文件媒体信息新增需要随工作区带走的字段时，`pack_state.py` 的读出、清洗、合并与 `pack_apply.py` 的写回一起改，并提高 `pack_format.FORMAT_VERSION`（旧版本会丢掉不认识的字段再写回去）
+- 数据包的内容来自外部，进数据库前必须经过 `pack_state.clean_state`；`pack_format._KEY` 不能换，换了已有的数据包全部读不出来
+- 数据包里没有某个文件的记录，不代表它的标签被清空；清空是一条空记录，文件不在了是带 `missing` 的记录，挪走了的再带 `to`。应用内移动文件要改原来那一行的 `path`（`files_pack_moved` 触发器据此登记去向），不能删了重建。改合并规则后要跑 `tests/test_workspace_pack*.py`，其中有随机多机测试
+- 用户在应用里删文件走 `Repo.delete_files(..., by_user=True)`，否则它的标签会跑到另一份相同的文件上；把一个标签并进另一个后要调 `Repo.note_merged_tag`，否则不在本机的文件会丢标签
+- 删除文件只删 `files` 的行，关联靠外键级联：`files_pack_lost` 触发器要在那一刻读到标签，先删关联会让文件回来时标签丢失。用原生 SQL 或 Core 改标签、又不算用户改动时，要把 `changed_at` 保持原值
+- 后台保存靠 `tag_data_generation()` 发现改动：新增存标签数据的表时，要加进 `db/session.py` 的 `_TAG_DATA_TABLES`，否则改了不会存进工作区
 
 ## 界面
 

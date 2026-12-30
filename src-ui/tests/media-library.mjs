@@ -12,6 +12,8 @@ globalThis.localStorage = {
   getItem: key => storage.get(key) ?? null,
   setItem: (key, value) => storage.set(key, String(value)),
   removeItem: key => storage.delete(key),
+  key: index => [...storage.keys()][index] ?? null,
+  get length() { return storage.size },
 }
 // 提示在 Node 里没有 DOM 可挂：换成记录，用例可以核对给用户看的那句话
 const messages = []
@@ -59,6 +61,8 @@ try {
   const flush = () => new Promise(resolve => setTimeout(resolve, 0))
   const plain = view => ({ ...view, conds: [...view.conds] })
   tagApi.getAll = async () => []
+  tagApi.getOrder = async () => null
+  tagApi.setOrder = async () => {}
   // 交叉筛选条的收窄结果：默认什么都不收窄，免得挂了 LibraryView 的用例打到真实网络
   const noFacetCounts = async () => ({ facets: {} })
   libraryApi.facetCounts = noFacetCounts
@@ -427,6 +431,66 @@ try {
     assert.deepEqual(calls[1].tag_groups, [[31, 32]])
     assert.equal(tab.queryError, ''); assert.equal(tab.isLoading, false)
     tagApi.getAll = async () => []
+  })
+
+  // ── 标签顺序 ──
+
+  await test('tag order comes from the workspace data, and a reorder is saved before the next reload', async () => {
+    const tags = useTagStore()
+    const saved = []
+    let order = [40, 10, 999]
+    tagApi.getAll = async () => TAGS.map(tag => ({ ...tag }))
+    tagApi.getOrder = async root => { assert.equal(root, 'A'); return order }
+    tagApi.setOrder = async (root, ids) => { await flush(); order = ids; saved.push([root, ids]) }
+    try {
+      await tags.loadTags('A')
+      // 已删除的标签不占位，没排过的接在后面；只是读取，不写回
+      assert.deepEqual(tags.orderedTags.map(tag => tag.id), [40, 10, 11, 12, 20, 21, 30, 31, 32])
+      assert.deepEqual(saved, [])
+      tags.reorderTags(20, 40)
+      await tags.reloadTags()
+      assert.deepEqual(saved, [['A', [20, 40, 10, 11, 12, 21, 30, 31, 32]]])
+      assert.deepEqual(tags.orderedTags.map(tag => tag.id), saved[0][1])
+    } finally {
+      tagApi.getAll = async () => []
+      tagApi.getOrder = async () => null
+      tagApi.setOrder = async () => {}
+    }
+  })
+
+  await test('a reorder made while tags are reloading is kept', async () => {
+    const tags = useTagStore()
+    let release
+    tagApi.getAll = async () => TAGS.map(tag => ({ ...tag }))
+    try {
+      await tags.loadTags('A')
+      tagApi.getAll = () => new Promise(resolve => { release = () => resolve(TAGS.map(tag => ({ ...tag }))) })
+      const reload = tags.reloadTags()
+      await flush()
+      tags.reorderTags(40, 10)
+      release(); await reload
+      assert.equal(tags.orderedTags[0].id, 40)
+    } finally { tagApi.getAll = async () => [] }
+  })
+
+  await test('tag orders kept in the browser by older versions are uploaded once, never over a saved one', async () => {
+    const tags = useTagStore()
+    const saved = []
+    storage.set('taghive:tag-order:D:/a', '[3,1]')
+    storage.set('taghive:tag-order:D:/b', '[2,4]')
+    storage.set('taghive:tag-order:__global__', '[5]')
+    storage.set('taghive:other', 'x')
+    tagApi.getOrder = async root => (root === 'D:/b' ? [9] : null)
+    tagApi.setOrder = async (root, ids) => { if (!root) throw new Error('offline'); saved.push([root, ids]) }
+    try {
+      await tags.migrateLegacyTagOrders()
+      assert.deepEqual(saved, [['D:/a', [3, 1]]])
+      // 没传上去的留着，下次再传
+      assert.deepEqual([...storage.keys()].sort(), ['taghive:other', 'taghive:tag-order:__global__'])
+    } finally {
+      tagApi.getOrder = async () => null
+      tagApi.setOrder = async () => {}
+    }
   })
 
   // ── 位置的移动 ──

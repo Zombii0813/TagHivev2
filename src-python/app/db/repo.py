@@ -3,13 +3,14 @@ from __future__ import annotations
 from ..utils.paths import is_within, normalized_path, outermost_roots, path_prefix
 
 import threading
+import time
 from array import array
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping, Optional, TypeVar
 from pathlib import Path
 
-from sqlalchemy import Integer, case, delete, exists, false, func, literal, or_, select, text, type_coerce, update, insert
+from sqlalchemy import Integer, Text, case, delete, exists, false, func, literal, or_, select, text, type_coerce, update, insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, aliased, selectinload
 from sqlalchemy.sql import operators
@@ -28,8 +29,8 @@ from ..core.cursor_pagination import (
 )
 from ..utils.file_types import IMAGE_EXTENSIONS
 from .models import (
-    File, FileTag, FileSearch, Tag, FolderCover, MediaLibrary, MediaLibraryFacet, MediaLibraryRoot, MediaMeta,
-    MediaStill,
+    DeletedTag, File, FileTag, FileSearch, Tag, FolderCover, MediaLibrary, MediaLibraryFacet, MediaLibraryRoot, MediaMeta,
+    MediaStill, WorkspacePackLost, new_uid,
 )
 from .session import NATURAL_COLLATION, has_pending_writes
 from .sorting import file_order, MEDIA_SORTS, SORT_COLUMNS
@@ -722,13 +723,28 @@ class Repo:
             query = query.limit(limit)
         return list(self.session.execute(query).scalars())
 
-    def delete_files(self, file_ids: Iterable[int]) -> None:
-        """批量删除文件及其标签关联"""
+    def delete_files(self, file_ids: Iterable[int], by_user: bool = False) -> None:
+        """批量删除文件，标签关联、媒体信息随外键级联删除。
+
+        不要先删关联：files 表的触发器要在删除那一刻读到它们，文件回来时才还得回去。
+
+        Args:
+            file_ids: 文件 ID
+            by_user: 用户在应用里删除的。这样的文件不是挪了位置，它的标签只在原路径上还原，
+                不会加到别处另一份相同的文件上
+        """
         file_ids = list(file_ids)
         if not file_ids:
             return
-        self.session.execute(delete(FileTag).where(FileTag.file_id.in_(file_ids)))
+        paths = self.session.execute(select(File.path).where(File.id.in_(file_ids))).scalars().all() if by_user else []
         self.session.execute(delete(File).where(File.id.in_(file_ids)))
+        lost_path = func.lower(func.rtrim(WorkspacePackLost.workspace, "/", type_=Text) + "/" + WorkspacePackLost.rel_path)
+        for start in range(0, len(paths), 500):
+            self.session.execute(
+                update(WorkspacePackLost)
+                .where(lost_path.in_([func.lower(path) for path in paths[start:start + 500]]))
+                .values(by_user=True).execution_options(synchronize_session=False)
+            )
         # 清除缓存
         self.clear_search_cache()
 
@@ -843,8 +859,7 @@ class Repo:
     def get_sibling_tag(self, name: str, workspace: str | None, parent_id: int | None) -> Tag | None:
         """在同一父标签下按名称查找标签
 
-        标签名的唯一范围是 (workspace, parent_id, name)。新建、改名、移动、
-        导入标签时都用它查重。
+        标签名的唯一范围是 (workspace, parent_id, name)。新建、改名、移动时都用它查重。
 
         Args:
             name: 标签名称
@@ -1020,11 +1035,27 @@ class Repo:
 
         # 丢掉 source 上可能已加载的 children / files 集合：它们此刻已过期，
         # 带着旧集合删除会让 ORM 把刚改挂的子标签的 parent_id 清空
+        source_uid, target_uid, scope = source.uid, target.uid, source.workspace
         self.session.expire(source)
         self.delete_tag(source_id)
         self.session.flush()
+        self.note_merged_tag(source_uid, target_uid, scope)
         self.clear_search_cache()
         return int(moved)
+
+    def note_merged_tag(self, uid: str, into: str, workspace: str | None) -> None:
+        """记下一个标签并进了另一个：还没读到的数据包里、暂时不在的文件上，用的仍是原来的标识。
+
+        Args:
+            uid: 已经不在的标签的 uid
+            into: 留下的标签的 uid
+            workspace: 不在了的那个属于哪个工作区，全局标签为 None
+        """
+        # 先让删除落库：触发器会登记同一个 uid，这里再盖上去
+        self.session.flush()
+        self.session.execute(insert(DeletedTag).prefix_with("OR REPLACE"), [
+            {"uid": uid, "workspace": workspace or "", "at": time.time(), "into": into},
+        ])
 
     # ========== 浏览维度的约束 ==========
 
@@ -1227,21 +1258,6 @@ class Repo:
         if touched:
             self.clear_search_cache()
         return AttachResult(tuple(sorted(removed_tags)), len(touched))
-
-    def files_with_other_value(self, file_ids: Iterable[int], facet_id: int, value_id: int) -> set[int]:
-        """这批文件里，在某维度下已经带着目标取值以外的取值的文件。
-
-        供导入标签包时「本地已有别的取值就保留本地」使用。
-
-        Args:
-            file_ids: 文件 ID
-            facet_id: 维度标签 ID
-            value_id: 目标取值标签 ID
-
-        Returns:
-            文件 ID 集合
-        """
-        return {file_id for file_id, _ in self._other_value_links(file_ids, facet_id, value_id)}
 
     def count_multi_value_files(self, facet_id: int) -> int:
         """统计在某维度下带着两个及以上不同取值的文件数。
@@ -1508,7 +1524,7 @@ class Repo:
     def tidy_facet_issues(self, batch_size: int = DEFAULT_BATCH_SIZE) -> FacetTidyResult:
         """一次性整理不合浏览维度规则的历史数据（find_facet_issues 查出的两类）。
 
-        分两步，规则与导入标签包时一致：
+        分两步：
 
         1. 直接挂在维度上的文件关联：移除。这类关联不计入任何取值，也不影响
            「未整理」的判定，移除前后媒体库显示不变。
@@ -1566,6 +1582,13 @@ class Repo:
                     .on_conflict_do_nothing()
                 )
 
+        uids: dict[int, str] = {}
+        involved = [*deep_ids, *by_value]
+        for start in range(0, len(involved), batch_size):
+            uids.update(self.session.execute(
+                select(Tag.id, Tag.uid).where(Tag.id.in_(involved[start:start + batch_size]))
+            ).all())
+
         # 全部改挂完再删。父子跨批时父标签先删，子标签的 parent_id 被外键置空，
         # 仍按 id 在后一批删除，不需要自底向上排序
         for start in range(0, len(deep_ids), batch_size):
@@ -1578,7 +1601,8 @@ class Repo:
                 delete(Tag).where(Tag.id.in_(chunk)).execution_options(synchronize_session="fetch")
             )
 
-        self.session.flush()
+        for tag_id, value_id in pairs:
+            self.note_merged_tag(uids[tag_id], uids[value_id], None)
         # 丢掉已加载的 tag.files、file.tags、tag.children 旧集合
         self.session.expire_all()
         self.clear_search_cache()
@@ -1622,6 +1646,12 @@ class Repo:
                 .values(workspace=scope)
                 .execution_options(synchronize_session="fetch")
             )
+        # 同一个文件夹有两份时，两边的标签标识相同；换了作用域就不再是同一个，换个新标识分开
+        moved, twin = aliased(Tag), aliased(Tag)
+        for twin_id in self.session.execute(
+            select(moved.id).join(twin, (twin.uid == moved.uid) & (twin.id != moved.id)).where(moved.id.in_(ids)).distinct()
+        ).scalars().all():
+            self.session.get(Tag, twin_id).uid = new_uid()
         self.session.flush()
         self.clear_search_cache()
 
@@ -1702,13 +1732,13 @@ class Repo:
         result = self._drop_other_values(file_ids, targets) if targets else AttachResult()
 
         existing = {
-            (ft.file_id, ft.tag_id)
-            for ft in self.session.execute(
-                select(FileTag).where(
+            (file_id, tag_id)
+            for file_id, tag_id in self.session.execute(
+                select(FileTag.file_id, FileTag.tag_id).where(
                     FileTag.file_id.in_(file_ids),
                     FileTag.tag_id.in_(tag_ids),
                 )
-            ).scalars()
+            )
         }
 
         new_associations: list[dict] = []
@@ -1725,6 +1755,25 @@ class Repo:
             # 清除缓存
             self.clear_search_cache()
         return result
+
+    def attach_tag_pairs(self, pairs: Iterable[tuple[int, int]]) -> None:
+        """成批写入已经定好的「文件、标签」关联，已有的跳过。读入工作区数据包时用。
+
+        不替换不可交叉维度下原有的取值：合并时已经定好每个文件留哪些。
+        按文件排好序再写，几十万条也只要几秒。
+
+        Args:
+            pairs: (文件 ID, 标签 ID)
+
+        Raises:
+            ValueError: 标签里有浏览维度
+        """
+        rows = [{"file_id": file_id, "tag_id": tag_id} for file_id, tag_id in sorted(set(pairs))]
+        if not rows:
+            return
+        self.ensure_attachable(list({row["tag_id"] for row in rows}))
+        self.session.execute(FileTag.__table__.insert().prefix_with("OR IGNORE"), rows)
+        self.clear_search_cache()
 
     def detach_all_tags(self, file_row: File) -> None:
         """移除文件的所有标签"""
@@ -2691,6 +2740,7 @@ class Repo:
             self._replace_library_roots(library_id, roots)
         if facet_ids is not None:
             self._replace_library_facets(library_id, facet_ids)
+            library.changed_at = time.time()
         self.session.flush()
         return library
 
@@ -3398,7 +3448,7 @@ class Repo:
         """写入文件的片名、年份、封面与封面来源。
 
         只修改 fields 里出现的键；字符串去掉首尾空白，空串视为没有。
-        封面图片与封面来源互斥，规则收在这里，接口与标签包导入共用：
+        封面图片与封面来源互斥，规则收在这里，接口与读取工作区数据包共用：
         fields 里出现 cover_path 键（含 None，即恢复默认）时清掉 cover_mode
         （同一次没有一并给出 cover_mode 时）；cover_mode 为 'thumbnail' 时清掉 cover_path。
         写完后四项都没有时删除这一行。不提交事务。

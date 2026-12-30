@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+import time
+import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, Text, UniqueConstraint, text
 from sqlalchemy.orm import relationship
 
 from .session import Base
+
+
+def new_uid() -> str:
+    """生成跨机器不变的标识，工作区数据包用它认出同一个标签或媒体库。
+
+    Returns:
+        32 位十六进制字符串
+    """
+    return uuid.uuid4().hex
 
 
 class File(Base):
@@ -78,6 +89,12 @@ class Tag(Base):
     # False 时一个文件在该维度下只有一个取值，新加的取值替换原有的。只对维度有意义，普通标签保持 True
     facet_multi = Column(Boolean, nullable=False, default=True, server_default=text("1"))
     cover_path = Column(Text, nullable=True)  # 人物头像或分类封面的图片路径（POSIX 形式）
+    # 跨机器不变的标识：改名、换父级后仍认得出是同一个标签。同一个文件夹复制成两个工作区时，
+    # 两边的工作区标签可以有相同的 uid，所以只在一个作用域内唯一
+    uid = Column(Text, nullable=True, default=new_uid)
+    # 最后一次改动的时间（时间戳）。全局标签在几个工作区的数据包里各有一份，靠它认出哪份新；
+    # 读入数据包时要写成那边的时间，不能算作这台机器的改动
+    changed_at = Column(Float, nullable=False, default=time.time, onupdate=time.time, server_default=text("0"))
     created_at = Column(DateTime, default=datetime.utcnow)
 
     files = relationship("File", secondary="file_tags", back_populates="tags")
@@ -160,6 +177,8 @@ class MediaLibrary(Base):
     media_types = Column(Text, nullable=False, default="video")  # 收录的文件类型，逗号分隔
     icon = Column(Text, nullable=True)
     position = Column(Integer, nullable=False, default=0)  # 侧栏中的排列顺序（全局）
+    uid = Column(Text, nullable=True, default=new_uid)  # 跨机器不变的标识，见 Tag.uid
+    changed_at = Column(Float, nullable=False, default=time.time, onupdate=time.time, server_default=text("0"))  # 见 Tag.changed_at
     created_at = Column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (
@@ -241,6 +260,106 @@ class MediaStill(Base):
         Index("idx_media_stills_file_position", "file_id", "position"),  # 按文件取截图并排序
         Index("idx_media_stills_path", "path"),  # 回收时按路径数引用
     )
+
+
+class WorkspacePack(Base):
+    """工作区数据包的同步状态 - 每个工作区一行
+
+    数据包是工作区根目录的 .taghive.thepack。base 是本机与数据包最后一次一致时的内容，
+    合并时据此分清「哪一边改了」：没有它就分不出删除与新增。
+    """
+
+    __tablename__ = "workspace_packs"
+
+    workspace = Column(Text, primary_key=True)  # 工作区根（POSIX 形式）
+    revision = Column(Text, nullable=False)  # 一致时数据包的版本标识
+    history = Column(Text, nullable=False, default="[]")  # 更早的版本标识，JSON 数组，新的在前
+    at = Column(Float, nullable=False)  # 核对的时间，之后入库的文件才可能是从别处挪来的
+    base = Column(LargeBinary, nullable=False)  # 一致时的内容，压缩后的 JSON
+
+
+class WorkspacePackPending(Base):
+    """数据包里有、但本机还没找到对应文件的记录
+
+    文件可能还在复制或同步的路上，也可能在本机被删、被挪走了。先留着并原样写回数据包，
+    文件出现后再写到文件上。
+    """
+
+    __tablename__ = "workspace_pack_pending"
+
+    workspace = Column(Text, primary_key=True)
+    rel_path = Column(Text, primary_key=True)  # 相对工作区根的路径
+    record = Column(Text, nullable=False)  # 文件记录，JSON
+    # 文件是在本机的应用外消失的：可能是挪了位置，允许到别处去认；其余的只在原路径上还原
+    movable = Column(Boolean, nullable=False, default=False)
+
+
+class WorkspacePackLost(Base):
+    """刚从索引里消失的文件，由 files 表的触发器登记，下次同步时转成 WorkspacePackPending
+
+    索引里没有了，不等于标签不要了：文件可能被挪走、换了盘，或稍后从回收站还原。
+    """
+
+    __tablename__ = "workspace_pack_lost"
+
+    workspace = Column(Text, primary_key=True)
+    rel_path = Column(Text, primary_key=True)  # 相对工作区根的路径
+    size = Column(Integer, nullable=True)
+    mtime = Column(Float, nullable=True)
+    details = Column(Text, nullable=False)  # JSON：消失那一刻的标签 uid、片名、年份、封面、照片
+    at = Column(Float, nullable=False)  # 消失的时间
+    by_user = Column(Boolean, nullable=False, default=False, server_default=text("0"))  # 在应用里删除的
+
+
+class WorkspacePackMove(Base):
+    """工作区里的文件从哪个位置挪到了哪里，写进数据包之前先记着
+
+    应用内的移动、改名由 files 表的触发器登记；应用外的在认出来之后登记。
+    """
+
+    __tablename__ = "workspace_pack_moves"
+
+    workspace = Column(Text, primary_key=True)
+    old_path = Column(Text, primary_key=True)  # 相对工作区根的路径
+    new_path = Column(Text, nullable=False)
+
+
+class DeletedTag(Base):
+    """删掉的全局标签与删除时间，由 tags 表的触发器登记；并进别的标签的由 Repo.note_merged_tag 登记
+
+    这台机器删标签时没打开的工作区，数据包里还有它；之后读到时据此判断是删得晚还是那边改得晚。
+    并进别的标签的，数据包、等着文件的记录里原来的标识都按 into 换成新的。工作区标签只在自己的
+    工作区里换：复制出来的工作区里有同标识的标签，那是另一个。
+    """
+
+    __tablename__ = "deleted_tags"
+
+    uid = Column(Text, primary_key=True)
+    workspace = Column(Text, primary_key=True, default="")  # 属于哪个工作区，全局标签为空串
+    at = Column(Float, nullable=False)
+    into = Column(Text, nullable=True)  # 并进了哪个标签（uid）；单纯删掉的为空
+
+
+class WorkspacePackImage(Base):
+    """工作区以外的封面图在数据包里叫什么 - 每张图一行
+
+    要读出原图、缩小后才算得出，一张大图要一秒多，记下来免得每次启动重算。
+    """
+
+    __tablename__ = "workspace_pack_images"
+
+    path = Column(Text, primary_key=True)  # 本机的图片路径
+    stamp = Column(Text, nullable=False)  # 大小与修改时间，变了就重算
+    reference = Column(Text, nullable=True)  # 图片引用；不是能识别的图片时为空
+
+
+class TagOrder(Base):
+    """标签面板里手工排好的标签顺序 - 每个工作区一份，全局视图与媒体库共用空串那份"""
+
+    __tablename__ = "tag_orders"
+
+    workspace = Column(Text, primary_key=True)
+    tag_uids = Column(Text, nullable=False)  # Tag.uid 的 JSON 数组
 
 
 class FileSearch(Base):

@@ -106,6 +106,37 @@ _PENDING_WRITE_KEY = "taghive_pending_write"
 _TOTAL_CHANGES_KEY = "taghive_total_changes"
 
 
+# 会改变标签数据的写语句，见 _changes_tag_data
+_WRITE_TARGET = re.compile(r'\s*(INSERT|REPLACE|UPDATE|DELETE)\b(?:\s+OR\s+\w+)?(?:\s+(?:INTO|FROM))?\s+"?(\w+)', re.IGNORECASE)
+_TAG_DATA_TABLES = frozenset((
+    "tags", "file_tags", "media_meta", "media_stills", "folder_covers", "tag_orders",
+    "media_libraries", "media_library_roots", "media_library_facets",
+))
+_SETS_FILE_PATH = re.compile(r"\bSET\b.*\bpath\s*=", re.IGNORECASE | re.DOTALL)
+# 连接信息字典里的标记：这条连接自借出以来改过标签数据
+_PENDING_TAG_WRITE_KEY = "taghive_pending_tag_write"
+
+
+def _changes_tag_data(statement: str) -> bool:
+    """判断一条写语句会不会改变存进工作区的标签数据。
+
+    补探测时长、生成缩略图这类写入很频繁，与标签无关，不该让每个工作区重新核对一遍。
+
+    Args:
+        statement: 写语句
+
+    Returns:
+        改的是标签、关联、媒体信息、媒体库，或增删、移动了文件时为 True；认不出的也算
+    """
+    match = _WRITE_TARGET.match(statement)
+    if match is None:
+        return True
+    verb, table = match.group(1).upper(), match.group(2).lower()
+    if table == "files":
+        return verb != "UPDATE" or _SETS_FILE_PATH.search(statement) is not None
+    return table in _TAG_DATA_TABLES
+
+
 def _is_write_statement(statement: str) -> bool:
     """判断一条 SQL 是否以写语句关键字开头。
 
@@ -131,11 +162,13 @@ def _register_change_tracking(engine) -> None:
     Args:
         engine: 刚创建的 SQLAlchemy 引擎
     """
-    from ..core.query_cache import bump_data_generation
+    from ..core.query_cache import bump_data_generation, bump_tag_data_generation
 
-    def mark_written(info: dict) -> None:
+    def mark_written(info: dict, statement: str) -> None:
         """给连接打上未提交写入的标记，版本号加一。"""
         info[_PENDING_WRITE_KEY] = True
+        if not info.get(_PENDING_TAG_WRITE_KEY) and _changes_tag_data(statement):
+            info[_PENDING_TAG_WRITE_KEY] = True
         bump_data_generation()
 
     @event.listens_for(engine, "connect")
@@ -145,15 +178,15 @@ def _register_change_tracking(engine) -> None:
     @event.listens_for(engine, "before_cursor_execute")
     def _on_before_execute(conn, _cursor, statement, _parameters, _context, _executemany):  # noqa: ANN001
         if _is_write_statement(statement):
-            mark_written(conn.info)
+            mark_written(conn.info, statement)
 
     @event.listens_for(engine, "after_cursor_execute")
-    def _on_after_execute(conn, cursor, _statement, _parameters, _context, _executemany):  # noqa: ANN001
+    def _on_after_execute(conn, cursor, statement, _parameters, _context, _executemany):  # noqa: ANN001
         info = conn.info
         changes = cursor.connection.total_changes
         if changes != info.get(_TOTAL_CHANGES_KEY):
             info[_TOTAL_CHANGES_KEY] = changes
-            mark_written(info)
+            mark_written(info, statement)
 
     @event.listens_for(engine, "checkin")
     def _on_checkin(dbapi_conn, connection_record):  # noqa: ANN001
@@ -168,6 +201,8 @@ def _register_change_tracking(engine) -> None:
             info[_TOTAL_CHANGES_KEY] = changes
         if written:
             bump_data_generation()
+        if info.pop(_PENDING_TAG_WRITE_KEY, False):
+            bump_tag_data_generation()
 
 
 def has_pending_writes(session: Session) -> bool:
@@ -230,7 +265,7 @@ def init_db(db_path: Path) -> None:
         _engine_path = db_path
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def _ensure_schema() -> None:
@@ -242,6 +277,11 @@ def _ensure_schema() -> None:
         version = raw.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
             raise RuntimeError("数据库版本高于当前应用支持的版本")
+        if version < SCHEMA_VERSION:
+            # 触发器引用着标签表，不先去掉就没法重建它；迁移完在下面重新建
+            raw.execute("DROP TRIGGER IF EXISTS files_pack_lost")
+            raw.execute("DROP TRIGGER IF EXISTS files_pack_moved")
+            raw.execute("DROP TRIGGER IF EXISTS tags_deleted")
         if version < 1:
             additions = {
                 "files": {"modified_at": "FLOAT", "duration": "FLOAT", "width": "INTEGER",
@@ -319,6 +359,63 @@ def _ensure_schema() -> None:
             raw.execute("CREATE INDEX IF NOT EXISTS idx_media_stills_file_position ON media_stills(file_id, position)")
             raw.execute("CREATE INDEX IF NOT EXISTS idx_media_stills_path ON media_stills(path)")
             raw.execute("PRAGMA user_version=7")
+        if version < 8:
+            # 标签与媒体库加跨机器不变的标识 uid，工作区数据包用它对应两台机器上的同一项；
+            # 数据包用的几张表与标签顺序表已由 create_all 建好
+            for table in ("tags", "media_libraries"):
+                existing = {row[1] for row in raw.execute(f"PRAGMA table_info({table})")}
+                if "uid" not in existing:
+                    raw.execute(f"ALTER TABLE {table} ADD COLUMN uid TEXT")
+                raw.execute(f"UPDATE {table} SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL")
+                if "changed_at" not in existing:
+                    raw.execute(f"ALTER TABLE {table} ADD COLUMN changed_at FLOAT NOT NULL DEFAULT 0")
+                    raw.execute(f"UPDATE {table} SET changed_at = COALESCE(CAST(strftime('%s', created_at) AS REAL), 0)")
+            raw.execute("PRAGMA user_version=8")
+        # 文件消失的那一刻就连同标签一起记下：上次保存的内容里可能还没有刚做的改动。
+        # 关联要在删除文件时级联删掉，先删关联再删文件的话这里什么都读不到
+        raw.execute("""
+            CREATE TRIGGER IF NOT EXISTS files_pack_lost BEFORE DELETE ON files
+            WHEN EXISTS (SELECT 1 FROM file_tags WHERE file_id = old.id)
+                OR EXISTS (SELECT 1 FROM media_meta WHERE file_id = old.id)
+                OR EXISTS (SELECT 1 FROM media_stills WHERE file_id = old.id)
+            BEGIN
+                INSERT OR REPLACE INTO workspace_pack_lost(workspace, rel_path, size, mtime, at, details)
+                SELECT workspace, substr(old.path, length(rtrim(workspace, '/')) + 2), old.size, old.modified_at,
+                    (julianday('now') - 2440587.5) * 86400.0,
+                    json_object(
+                        'tags', (SELECT json_group_array(tags.uid) FROM file_tags JOIN tags ON tags.id = file_tags.tag_id
+                                 WHERE file_tags.file_id = old.id),
+                        'title', (SELECT title FROM media_meta WHERE file_id = old.id),
+                        'year', (SELECT year FROM media_meta WHERE file_id = old.id),
+                        'cover_path', (SELECT cover_path FROM media_meta WHERE file_id = old.id),
+                        'cover_mode', (SELECT cover_mode FROM media_meta WHERE file_id = old.id),
+                        'stills', (SELECT json_group_array(path) FROM (
+                            SELECT path FROM media_stills WHERE file_id = old.id ORDER BY position, id))
+                    )
+                FROM workspace_packs
+                WHERE lower(substr(old.path, 1, length(rtrim(workspace, '/')) + 1)) = lower(rtrim(workspace, '/') || '/');
+            END
+        """)
+        # 应用内移动、改名：标签跟着文件走，别的机器要知道旧位置的记录该去哪
+        raw.execute("""
+            CREATE TRIGGER IF NOT EXISTS files_pack_moved AFTER UPDATE OF path ON files
+            WHEN lower(old.path) <> lower(new.path)
+            BEGIN
+                INSERT OR REPLACE INTO workspace_pack_moves(workspace, old_path, new_path)
+                SELECT workspace, substr(old.path, length(rtrim(workspace, '/')) + 2),
+                    substr(new.path, length(rtrim(workspace, '/')) + 2)
+                FROM workspace_packs
+                WHERE lower(substr(old.path, 1, length(rtrim(workspace, '/')) + 1)) = lower(rtrim(workspace, '/') || '/')
+                    AND lower(substr(new.path, 1, length(rtrim(workspace, '/')) + 1)) = lower(rtrim(workspace, '/') || '/');
+            END
+        """)
+        raw.execute("""
+            CREATE TRIGGER IF NOT EXISTS tags_deleted AFTER DELETE ON tags
+            WHEN old.workspace IS NULL AND old.uid IS NOT NULL
+            BEGIN
+                INSERT OR REPLACE INTO deleted_tags(uid, workspace, at) VALUES (old.uid, '', (julianday('now') - 2440587.5) * 86400.0);
+            END
+        """)
         violations = raw.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise RuntimeError(f"数据库外键校验失败: {violations[:5]}")

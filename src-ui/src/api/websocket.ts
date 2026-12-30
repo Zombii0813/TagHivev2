@@ -97,6 +97,21 @@ class WebSocketClient {
     this.socket.on('libraries_changed', (data: { library_ids: number[] }) => {
       this.emit('libraries_changed', data)
     })
+
+    // 从工作区读入了别的机器保存的标签数据
+    this.socket.on('workspace_pack_loaded', (data: { path: string }) => {
+      this.emit('workspace_pack_loaded', data)
+    })
+
+    // 挪了位置或刚出现的文件找回了标签
+    this.socket.on('workspace_pack_attached', (data: { path: string }) => {
+      this.emit('workspace_pack_attached', data)
+    })
+
+    // 工作区里的标签数据读不了或写不进去
+    this.socket.on('workspace_pack_error', (data: { path: string; message: string }) => {
+      this.emit('workspace_pack_error', data)
+    })
   }
 
   disconnect(): void {

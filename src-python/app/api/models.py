@@ -674,112 +674,15 @@ class ScanProgressDTO(BaseModel):
 FolderNodeDTO.model_rebuild()
 
 
-# ========== 标签导入导出相关 DTO ==========
+# ========== 标签顺序 ==========
 
 
-class TagExportRequestDTO(BaseModel):
-    """标签导出请求 DTO"""
-    workspace: str
-    target: str                          # 标签包的保存路径，已存在时覆盖
-    tag_ids: Optional[List[int]] = None  # 为空表示导出 workspace 下所有标签
-    include_thumbnails: bool = False     # 是否将本地 small 缩略图（仅图片/视频）以 base64 内联
-    tag_order: List[int] = Field(default_factory=list)  # 标签面板里手工排好的顺序，只存在前端
+class TagOrderDTO(BaseModel):
+    """手工排好的标签顺序
 
-
-class TagExportResultDTO(BaseModel):
-    """标签导出结果 DTO"""
-    path: str               # 标签包的保存路径
-    images: int             # 随包带上的封面与照片数
-    images_failed: int      # 源图已不在或读不出来、没能带上的图片数
-
-
-class ImportPreviewRequestDTO(BaseModel):
-    """导入预览请求 DTO"""
-    workspace: str
-    path: str  # 标签包的本机路径
-
-
-class ExportedTagDTO(BaseModel):
-    """导入预览中的标签条目 DTO"""
-    export_id: str
-    name: str
-    color: Optional[str] = None
-    icon: Optional[str] = None
-    description: Optional[str] = None
-    parent_export_id: Optional[str] = None
-    facet_kind: Optional[str] = None     # 浏览维度类型（person / category），普通标签为空；v3 包起才有
-    facet_multi: bool = True             # 维度的取值能否交叉；v4 包起才有，缺省为可交叉
-    conflict: bool = False               # 当前 workspace 下是否同级同名冲突
-    existing_tag_id: Optional[int] = None
-    merged_into_value: bool = False      # 维度下第二层及更深的标签：导入时并入所属取值，不单独建
-
-
-class FileMatchEntryDTO(BaseModel):
-    """文件匹配预览条目 DTO"""
-    rel_path: str
-    name: str
-    size: int
-    mtime: Optional[float] = None
-    tag_export_ids: List[str] = Field(default_factory=list)
-    candidate_file_ids: List[int] = Field(default_factory=list)
-    thumbnail: Optional[str] = None  # base64 编码的 small 缩略图，导出包未携带时为 None
-
-
-class ImportPreviewDTO(BaseModel):
-    """导入预览结果 DTO"""
-    token: str
-    schema_version: int
-    exported_at: str
-    source_workspace: str
-    target_workspace: str
-    tags: List[ExportedTagDTO]
-    unique: List[FileMatchEntryDTO]
-    multiple: List[FileMatchEntryDTO]
-    unmatched: List[FileMatchEntryDTO]
-
-
-class ImportRelocateRequestDTO(BaseModel):
-    """重定位请求 DTO
-
-    mode='manual' 时 rel_path 与 file_id 必填，将该未匹配条目锁定到指定本地文件。
-    mode='skip_all' 时清空未匹配列表。
+    Attributes:
+        root: 工作区根路径，为空表示全局视图与媒体库共用的那份
+        tag_ids: 标签 ID，按显示先后；没有排过时为 None
     """
-    token: str
-    mode: str  # 'manual' | 'skip_all'
-    rel_path: Optional[str] = None
-    file_id: Optional[int] = None
-
-
-class ImportTagDecisionDTO(BaseModel):
-    """单个标签的最终冲突裁决"""
-    export_id: str
-    strategy: str        # 'skip' | 'merge' | 'rename'
-    new_name: Optional[str] = None  # strategy='rename' 时使用
-
-
-class ImportFileDecisionDTO(BaseModel):
-    """单个文件条目的最终裁决：勾选要关联的本地 file_id 列表（空 = 跳过）"""
-    rel_path: str
-    file_ids: List[int] = Field(default_factory=list)
-
-
-class ImportCommitRequestDTO(BaseModel):
-    """导入提交请求 DTO"""
-    token: str
-    tag_decisions: List[ImportTagDecisionDTO] = Field(default_factory=list)
-    file_decisions: List[ImportFileDecisionDTO] = Field(default_factory=list)
-
-
-class ImportSummaryDTO(BaseModel):
-    """导入提交结果 DTO"""
-    tags_created: int
-    tags_reused: int
-    files_linked: int
-    files_skipped: int
-    libraries_created: int = 0    # 新建的媒体库数（目标工作区已有同名库的不重复创建）
-    meta_written: int = 0         # 补写了片名、年份或封面来源的文件数（只填本地为空的字段）
-    facet_links_dropped: int = 0  # 因指向维度本身而没有写入的文件关联数（本地文件 × 维度，同一对只计一次）
-    single_value_skipped: int = 0  # 不可交叉维度里没有写入的关联数（本地已有别的取值，或同一条记录里第二个取值）
-    covers_written: int = 0       # 写入的封面数，标签、媒体与目录的合计（本地已有封面的不覆盖）
-    stills_written: int = 0       # 写入的照片数
-    images_failed: int = 0        # 需要写入但包里没有、或内容不能识别的图片数
+    root: Optional[str] = None
+    tag_ids: Optional[List[int]] = None
